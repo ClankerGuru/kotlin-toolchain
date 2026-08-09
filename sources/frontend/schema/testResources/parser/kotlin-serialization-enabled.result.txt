@@ -2,13 +2,14 @@ Fragments:
   common
     External dependencies:
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-stdlib:2.3.21, trace=DefaultTrace, compile=true, runtime=true, exported=false)
-      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
+      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.11.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.kotlin.plugins.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
     Src folders:
       src
     Fragment dependencies:
     Settings: {
       kotlin: {
         apiVersion: <default> 1.9
+        compileIncrementally: <default> false
         languageVersion: 1.9
         serialization: {
           enabled: true
@@ -20,7 +21,7 @@ Fragments:
     External dependencies:
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-stdlib:2.3.21, trace=DefaultTrace, compile=true, runtime=true, exported=false)
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-test-junit5:2.3.21, trace=TransformedValueTrace(description=because the test engine is junit-5, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.Settings.junit, value = JUNIT5), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
-      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
+      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.11.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.kotlin.plugins.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
     Src folders:
       test
     Fragment dependencies:
@@ -28,6 +29,7 @@ Fragments:
     Settings: {
       kotlin: {
         apiVersion: <default> 1.9
+        compileIncrementally: <default> false
         languageVersion: 1.9
         serialization: {
           enabled: true
@@ -38,7 +40,7 @@ Fragments:
   jvm
     External dependencies:
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-stdlib:2.3.21, trace=DefaultTrace, compile=true, runtime=true, exported=false)
-      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
+      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.11.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.kotlin.plugins.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
     Src folders:
       src@jvm
     Fragment dependencies:
@@ -46,6 +48,7 @@ Fragments:
     Settings: {
       kotlin: {
         apiVersion: <default> 1.9
+        compileIncrementally: <default> false
         languageVersion: 1.9
         serialization: {
           enabled: true
@@ -57,7 +60,7 @@ Fragments:
     External dependencies:
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-stdlib:2.3.21, trace=DefaultTrace, compile=true, runtime=true, exported=false)
       MavenDependency(coordinates=org.jetbrains.kotlin:kotlin-test-junit5:2.3.21, trace=TransformedValueTrace(description=because the test engine is junit-5, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.Settings.junit, value = JUNIT5), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
-      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
+      MavenDependency(coordinates=org.jetbrains.kotlinx:kotlinx-serialization-core:1.11.0, trace=TransformedValueTrace(description=because Kotlinx Serialization is enabled, sourceValue=SchemaValue(property = org.jetbrains.amper.frontend.schema.kotlin.plugins.SerializationSettings.enabled, value = true), definitionTrace=DefaultTrace, precedingValue=null), compile=true, runtime=true, exported=false)
     Src folders:
       test@jvm
     Fragment dependencies:
@@ -66,6 +69,7 @@ Fragments:
     Settings: {
       kotlin: {
         apiVersion: <default> 1.9
+        compileIncrementally: <default> false
         languageVersion: 1.9
         serialization: {
           enabled: true
@@ -82,16 +86,8 @@ Artifacts:
   [jvm]
     Fragments:
       jvmTest
-Repositories:
+Repositories for resolution:
   - id: mavenCentral
     url: https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
-    publish: false
-    resolve: true
-    username: null
-    password: null
   - id: mavenGoogle
     url: https://maven.google.com
-    publish: false
-    resolve: true
-    username: null
-    password: null

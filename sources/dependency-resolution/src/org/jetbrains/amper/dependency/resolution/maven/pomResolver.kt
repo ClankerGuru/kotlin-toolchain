@@ -30,13 +30,15 @@ import org.jetbrains.amper.dependency.resolution.metadata.xml.Profile
 import org.jetbrains.amper.dependency.resolution.metadata.xml.ProfileActivation
 import org.jetbrains.amper.dependency.resolution.metadata.xml.Project
 import org.jetbrains.amper.dependency.resolution.metadata.xml.Properties
+import org.jetbrains.amper.dependency.resolution.metadata.xml.expandTemplate
 import org.jetbrains.amper.dependency.resolution.metadata.xml.expandTemplates
+import org.jetbrains.amper.dependency.resolution.metadata.xml.managementKey
 import org.jetbrains.amper.dependency.resolution.metadata.xml.parsePom
 import org.jetbrains.amper.dependency.resolution.metadata.xml.plus
+import org.jetbrains.amper.dependency.resolution.metadata.xml.systemPropertyOrEnvironmentVariable
 import org.jetbrains.amper.dependency.resolution.resolveSingleVersion
 import org.jetbrains.amper.incrementalcache.DynamicInputs
 import org.jetbrains.amper.incrementalcache.getDynamicInputs
-import org.jetbrains.amper.system.info.OsFamily
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CancellationException
 import java.util.regex.Pattern
@@ -90,25 +92,28 @@ private suspend fun Project.resolve(
         diagnosticsReporter.addMessage(ProjectHasMoreThanTenAncestors.asMessage(origin))
         return this
     }
-    val parentNode = parent?.let { context.createOrReuseDependency(it.coordinates, isBom = false) }
+    val parentProject = parent
+        ?.let { context.createOrReuseDependency(it.coordinates, isBom = false) }
+        ?.takeIf { it.pom.isDownloadedOrDownload(resolutionLevel, context, diagnosticsReporter) }
+        ?.let {
+            val text = it.pom.readText()
+            it.parsePom(text).resolve(context, resolutionLevel, diagnosticsReporter, depth + 1, origin)
+        }
+    val dynamicInputs = getDynamicInputs()
 
-    val activeProfiles = this.activeProfiles(context.settings)
+    val withoutProfilesProperties: Properties? = parentProject?.properties + properties
+    val activeProfiles = this.activeProfiles(context.settings, withoutProfilesProperties)
 
-    val project = if (parentNode != null
-        && parentNode.pom.isDownloadedOrDownload(resolutionLevel, context, diagnosticsReporter)
-    ) {
-        val text = parentNode.pom.readText()
-        val parentProject =
-            parentNode.parsePom(text).resolve(context, resolutionLevel, diagnosticsReporter, depth + 1, origin)
+    val project = if (parentProject != null) {
         copy(
             groupId = groupId ?: parentProject.groupId,
             artifactId = artifactId ?: parentProject.artifactId,
             version = version ?: parentProject.version,
             dependencies = activeProfiles.dependencies() + dependencies + parentProject.dependencies,
-            properties = parentProject.properties + properties + activeProfiles.properties(),
+            properties = withoutProfilesProperties + activeProfiles.properties(),
         ).let {
             val importedDependencyManagement =
-                it.resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth)
+                it.resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth, dynamicInputs)
             it.copy(
                 // Dependencies declared directly in pom.xml dependencyManagement section take precedence over directly imported dependencies,
                 // both in turn take precedence over parent dependencyManagement
@@ -118,35 +123,36 @@ private suspend fun Project.resolve(
         }
     } else if (parent != null && (groupId == null || artifactId == null || version == null)) {
         val importedDependencyManagement =
-            resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth)
+            resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth, dynamicInputs)
         copy(
             groupId = groupId ?: parent.groupId,
             artifactId = artifactId ?: parent.artifactId,
             version = version ?: parent.version,
             dependencies = activeProfiles.dependencies() + dependencies,
             dependencyManagement = activeProfiles.dependencyManagement() + dependencyManagement + importedDependencyManagement,
-            properties = properties + activeProfiles.properties(),
+            properties = withoutProfilesProperties + activeProfiles.properties(),
         )
     } else {
         val importedDependencyManagement =
-            resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth)
+            resolveImportedDependencyManagement(context, resolutionLevel, diagnosticsReporter, depth, dynamicInputs)
         copy(
             dependencies = activeProfiles.dependencies() + dependencies,
             dependencyManagement = activeProfiles.dependencyManagement() + dependencyManagement + importedDependencyManagement,
-            properties = properties + activeProfiles.properties(),
+            properties = withoutProfilesProperties + activeProfiles.properties(),
         )
     }
 
     val dependencyManagement = project.dependencyManagement?.copy(
         dependencies = project.dependencyManagement.dependencies?.copy(
-            dependencies = project.dependencyManagement.dependencies.dependencies.map { it.expandTemplates(project) }
+            dependencies = project.dependencyManagement.dependencies.dependencies
+                .map { it.expandTemplates(project, dynamicInputs) }
         )
     )
 
-    val dependencies = project.getEffectiveDependencies(dependencyManagement)
+    val dependencies = project.getEffectiveDependencies(dependencyManagement, dynamicInputs)
 
     return project
-        .expandTemplates()
+        .expandTemplates(dynamicInputs)
         .copy(
             dependencies = dependencies?.let { Dependencies(it) },
             dependencyManagement = dependencyManagement
@@ -156,12 +162,15 @@ private suspend fun Project.resolve(
 /**
  * @return raw project dependencies with resolved declarations.
  * Unspecified versions are resolved from the dependencyManagement section (if any),
- * Project properties used in the dependencies declaration are substituted with actual values.
+ * Project properties used in the dependency declaration are substituted with actual values.
  */
-private fun Project.getEffectiveDependencies(dependencyManagement: DependencyManagement?): List<Dependency>? =
+private fun Project.getEffectiveDependencies(
+    dependencyManagement: DependencyManagement?,
+    dynamicInputs: DynamicInputs,
+): List<Dependency>? =
     dependencies
     ?.dependencies
-    ?.map { it.expandTemplates(this) } // expanding properties used in groupId/artifactId
+    ?.map { it.expandTemplates(this, dynamicInputs) } // expanding properties used in groupId/artifactId
     ?.map { dep ->
         // Version and scope are set in the dependency itself
         if (dep.version != null && dep.scope != null) {
@@ -189,7 +198,10 @@ private fun Project.getEffectiveDependencies(dependencyManagement: DependencyMan
         // Return the dependency as is if no source for version and scope is found
         dep
     }
-    ?.map { it.expandTemplates(this) }
+    ?.map { it.expandTemplates(this, dynamicInputs) }
+    // Maven interpolates the model before merging the pom sections; thus, declarations that differ by
+    // a property reference only (e.g., by a classifier that expands to an empty value) are a single dependency.
+    ?.distinctBy { it.managementKey }
 
 /**
  * Resolve an effective imported dependencyManagement.
@@ -208,27 +220,30 @@ private suspend fun Project.resolveImportedDependencyManagement(
     resolutionLevel: ResolutionLevel,
     diagnosticsReporter: DiagnosticReporter,
     depth: Int,
-): DependencyManagement? = dependencyManagement
-    ?.dependencies
-    ?.dependencies
-    ?.map { it.expandTemplates(this) }
-    ?.mapNotNull {
-        if (it.scope == "import" && it.version != null) {
-            val dependency = context.createOrReuseDependency(it.coordinates, isBom = true)
-            if (dependency.pom.isDownloadedOrDownload(resolutionLevel, context, diagnosticsReporter)) {
-                val text = dependency.pom.readText()
-                val dependencyProject =
-                    dependency.parsePom(text).resolve(context, resolutionLevel, diagnosticsReporter, depth + 1)
-                dependencyProject.dependencyManagement
+    dynamicInputs: DynamicInputs,
+): DependencyManagement? {
+    return dependencyManagement
+        ?.dependencies
+        ?.dependencies
+        ?.map { it.expandTemplates(this, dynamicInputs) }
+        ?.mapNotNull {
+            if (it.scope == "import" && it.version != null) {
+                val dependency = context.createOrReuseDependency(it.coordinates, isBom = true)
+                if (dependency.pom.isDownloadedOrDownload(resolutionLevel, context, diagnosticsReporter)) {
+                    val text = dependency.pom.readText()
+                    val dependencyProject =
+                        dependency.parsePom(text).resolve(context, resolutionLevel, diagnosticsReporter, depth + 1)
+                    dependencyProject.dependencyManagement
+                } else {
+                    null
+                }
             } else {
                 null
             }
-        } else {
-            null
         }
-    }
-    ?.takeIf { it.isNotEmpty() }
-    ?.reduce(DependencyManagement::plus)
+        ?.takeIf { it.isNotEmpty() }
+        ?.reduce(DependencyManagement::plus)
+}
 
 
 private fun MavenDependency.parsePom(text: String): Project =
@@ -239,7 +254,7 @@ private fun sanitizePom(pomText: String, coordinates: MavenCoordinates): String 
         || coordinates.artifactId == "plexus-root")
         pomText.replace("&oslash;", "ø")
     else if (coordinates.artifactId == "hadoop-project")
-        // Removing Xlint: prefix (that is recognized as an unknown namespace by XML parser making entire XML invalid)
+        // Removing Xlint: prefix (that is recognized as an unknown namespace by XML parser, making entire XML invalid)
         pomText
             .replace("<Xlint:-", "<")
             .replace("<Xlint:", "<")
@@ -276,39 +291,42 @@ private fun List<Profile>.dependencyManagement(): DependencyManagement? {
     return dependencyManagement.takeIf { it?.dependencies?.dependencies?.isNotEmpty() == true }
 }
 
-private suspend fun Project.activeProfiles(settings: Settings): List<Profile> {
+private suspend fun Project.activeProfiles(settings: Settings, withoutProfileProperties: Properties?): List<Profile> {
     val profiles = this.profiles?.profiles ?: return emptyList()
+    // properties defined by the profiles themselves are not known yet,
+    // the inherited ones are all that can be used for the interpolation of an activation file path
+    val projectWithoutProfileProperties = copy(properties = withoutProfileProperties)
 
     val activatedProfiles =
-        profiles.filter { it.isActivated(settings) }.takeIf { it.isNotEmpty() }
+        profiles.filter { it.isActivated(settings, projectWithoutProfileProperties) }.takeIf { it.isNotEmpty() }
             ?: profiles.filter { it.isActiveByDefault() }
 
     return activatedProfiles
 }
 
-internal suspend fun Profile.isActivated(settings: Settings): Boolean {
-    return activation != null && activation.isActivated(settings)
+/**
+ * @param project the pom the profile belongs to, with the properties inherited from its parents;
+ * its properties take part in the interpolation of an activation file path.
+ */
+internal suspend fun Profile.isActivated(settings: Settings, project: Project): Boolean {
+    return activation != null && activation.isActivated(settings, project)
 }
 
-private suspend fun List<ProfileActivation>.isActivated(settings: Settings) =
-    isNotEmpty() && this.all { it.isActivated(settings) }
+private suspend fun List<ProfileActivation>.isActivated(settings: Settings, project: Project) =
+    isNotEmpty() && this.all { it.isActivated(settings, project) }
 
-private suspend fun ProfileActivation.isActivated(settings: Settings): Boolean {
+private suspend fun ProfileActivation.isActivated(settings: Settings, project: Project): Boolean {
     val dynamicInputs = getDynamicInputs()
-    return when {
-        jdk != null -> jdk.isActiveJdk(settings, dynamicInputs)
-        os != null -> os.isActive(dynamicInputs)
-        property != null -> property.isActive(dynamicInputs)
-        file != null -> file.isActive(dynamicInputs)
-        else -> false
-    }
+
+    return !(jdk == null && os == null && property == null && file == null)
+            && (jdk == null || jdk.isActiveJdk(settings, dynamicInputs))
+            && (os == null || os.isActive(dynamicInputs))
+            && (property == null || property.isActive(dynamicInputs))
+            && (file == null || file.isActive(project, dynamicInputs))
 }
 
 private fun getAndRegisterSystemProperty(name: String, dynamicInputs: DynamicInputs): String? =
     dynamicInputs.readSystemProperty(name)
-
-private fun getAndRegisterEnvironmentVariable(name: String, dynamicInputs: DynamicInputs): String? =
-    dynamicInputs.readEnv(name)
 
 private fun String.isActiveJdk(settings: Settings, dynamicInputs: DynamicInputs): Boolean {
     val actualVersion = settings.jdkVersion?.value
@@ -341,20 +359,42 @@ private fun ActivationOS.isActive(dynamicInputs: DynamicInputs): Boolean {
 
 private enum class OsActivationParameter(
     /**
-     * Value of parameter calculated based on the current system environment.
+     * The value of parameter calculated based on the current system environment.
      */
     val value: String,
-    val systemProperty: String?,
+    /**
+     * The system properties the actual [value] is derived from.
+     *
+     * They are registered as dynamic inputs whenever this parameter takes part in an activation condition, so that a
+     * cached resolution is invalidated when the environment it was resolved in changes. Note that the architecture
+     * alone doesn't identify a host: without registering these, a resolution cached on Linux x64 would be reused on
+     * Windows x64, where different profiles are active.
+     */
+    val systemProperties: List<String>,
 ) {
-    OS_NAME(value = Os.OS_NAME, systemProperty = "os.name"),
-    OS_FAMILY(value = Os.OS_FAMILY, systemProperty = null),
-    OS_ARCH(value = Os.OS_ARCH, systemProperty = "os.arch"),
-    OS_VERSION(value = Os.OS_VERSION, systemProperty = "os.version") {
+    OS_NAME(value = Os.OS_NAME, systemProperties = ["os.name"]),
+
+    /**
+     * A host belongs to several OS families at once: macOS is both `mac` and `unix`, for instance.
+     *
+     * [Os.OS_FAMILY] is merely the first family of the host in an unspecified iteration order, so the expected family
+     * must be tested with [Os.isFamily] rather than compared to it. Comparing to [Os.OS_FAMILY] fails to activate
+     * `<family>unix</family>` profiles on macOS (where that first family is `mac`), while Maven activates them, see
+     * `org.apache.maven.model.profile.activation.OperatingSystemProfileActivator`.
+     */
+    // Plexus derives the family from 'os.name', and additionally uses 'path.separator' to tell 'unix' and 'dos' apart
+    OS_FAMILY(value = Os.OS_FAMILY, systemProperties = ["os.name", "path.separator"]) {
+        override fun matchesActualValue(expectedValue: String): Boolean = Os.isFamily(expectedValue)
+    },
+
+    OS_ARCH(value = Os.OS_ARCH, systemProperties = ["os.arch"]),
+
+    OS_VERSION(value = Os.OS_VERSION, systemProperties = ["os.version"]) {
         override fun matches(expectedRawValue: String?, dynamicInputs: DynamicInputs): Boolean {
             // If the expected value is not defined, => this condition matches without checking the actual value.
             if (expectedRawValue == null) return true
 
-            systemProperty?.let { getAndRegisterSystemProperty(it, dynamicInputs) }
+            registerSystemProperties(dynamicInputs)
 
             val actualVersion = value.lowercase()
             return if (expectedRawValue.startsWith("regex:")) {
@@ -369,13 +409,13 @@ private enum class OsActivationParameter(
         // If the expected value is not defined, => this condition matches without checking the actual value.
         if (expectedRawValue == null) return true
 
-        // Register system property used for calculation the actual value of activation parameters as proceed
-        systemProperty?.let { getAndRegisterSystemProperty(it, dynamicInputs) }
+        // Register system properties used for calculation the actual value of activation parameters as proceed
+        registerSystemProperties(dynamicInputs)
 
         val expectedValueNegative = expectedRawValue.startsWith("!")
         val expectedValue = if (expectedValueNegative) expectedRawValue.substring(startIndex = 1) else expectedRawValue
 
-        val valuesMatch = value.equals(expectedValue, ignoreCase = true)
+        val valuesMatch = matchesActualValue(expectedValue)
 
         // XOR?
         return if (expectedValueNegative) {
@@ -386,24 +426,47 @@ private enum class OsActivationParameter(
             valuesMatch
         }
     }
+
+    /**
+     * Whether the current system environment matches the [expectedValue] declared in the activation condition
+     * (with the leading `!` of a negated condition already stripped).
+     */
+    open fun matchesActualValue(expectedValue: String): Boolean = value.equals(expectedValue, ignoreCase = true)
+
+    /**
+     * Registers the [systemProperties] this parameter is derived from as dynamic inputs of the resolution.
+     */
+    fun registerSystemProperties(dynamicInputs: DynamicInputs) {
+        systemProperties.forEach { getAndRegisterSystemProperty(it, dynamicInputs) }
+    }
 }
 
 private const val REGEX_PREFIX: String = "regex:"
 
-private fun ActivationFile.isActive(dynamicInputs: DynamicInputs): Boolean {
-    // todo (AB) : Support interpolation
-    // todo (AB) : See https://github.com/apache/maven/blob/f1cada5c1248dc0cd6252e737c292d018bfcfa80/compat/maven-model-builder/src/main/java/org/apache/maven/model/profile/activation/FileProfileActivator.java#L90
-    val [actualPath, existing] = if (!exists.isNullOrBlank()) {
-        exists.toPath()  to true
+/**
+ * Checks the `<file>` profile activation condition the same way Maven does, see
+ * `org.apache.maven.model.profile.activation.FileProfileActivator`.
+ */
+private fun ActivationFile.isActive(project: Project, dynamicInputs: DynamicInputs): Boolean {
+    val [declaredPath, existing] = if (!exists.isNullOrBlank()) {
+        exists to true
     } else if (!missing.isNullOrBlank()) {
-        missing.toPath()  to false
+        missing to false
     } else {
         // both conditions are omitted, there is no path to check => condition is not met
         return false
     }
 
-    // Path is presented but can't be parsed
-    actualPath ?: return false
+    val actualPath = declaredPath
+        // Maven declines interpolation of the path referencing the project directory if the latter is unknown,
+        // and the pom of an external library has no project directory
+        .takeIf { !it.contains($$"${basedir}") }
+        ?.expandTemplate(project, dynamicInputs)
+        // the path is presented but can't be parsed
+        ?.toPath()
+        // a relative path could only be resolved against the project directory, and an external library pom has none
+        ?.takeIf { it.isAbsolute }
+        ?: return false
 
     // Register path used in profile activation condition as proceed
     val actualPathExists = dynamicInputs.checkPathExistence(actualPath)
@@ -419,14 +482,8 @@ private fun ActivationProperty.isActive(dynamicInputs: DynamicInputs): Boolean {
     val propertyNameNegative = name.startsWith("!")
     val propertyName = if (propertyNameNegative) name.substring(startIndex = 1) else name
 
-    val actualPropertyValue = if (propertyName.startsWith("env.")) {
-        propertyName.substringAfter("env.")
-            .let { if (OsFamily.current.isWindows) it.uppercase() else it }
-            .let { getAndRegisterEnvironmentVariable(it, dynamicInputs) }
-    } else {
-        // todo (AB) : Support special property 'packaging' that should be taken from the POM file of a children of this parent POM.
-        getAndRegisterSystemProperty(propertyName, dynamicInputs)
-    }
+    // todo (AB) : Support special property 'packaging' that should be taken from the POM file of a children of this parent POM.
+    val actualPropertyValue = dynamicInputs.systemPropertyOrEnvironmentVariable(propertyName)
 
     return if (propertyNameNegative) {
         // condition is met if the property is not defined

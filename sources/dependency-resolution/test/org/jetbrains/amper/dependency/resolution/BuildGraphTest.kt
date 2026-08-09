@@ -438,6 +438,52 @@ class BuildGraphTest : BaseDRTest() {
     }
 
     /**
+     * This test checks that the file path string used in the maven activation profile condition
+     * is correctly interpolated.
+     *
+     * In particular, the library 'org.nd4j:nd4j-cuda-10_2:1_0_0-beta6' declares dependency on
+     * 'org.bytedeco:cuda'
+     * <dependency>
+     *     <groupId>org.bytedeco</groupId>
+     *     <artifactId>cuda</artifactId>
+     *     <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
+     *     <classifier>${dependency.platform}</classifier>
+     * </dependency>
+     *
+     * The default value of the property 'dependency.platform' is an empty string.
+     * It is defined in the parent POM 'org.nd4j:nd4j-backend-impls'.
+     * But additionally, it is overridden in the parent POM
+     * in the auto-activated profile:
+     * <profile>
+     *     <id>javacpp-platform-default</id>
+     *     <activation>
+     *         <file>
+     *             <exists>${user.dir}</exists>
+     *         </file>
+     *     </activation>
+     *     <properties>
+     *         <dependency.platform>${javacpp.platform}</dependency.platform>
+     *         <dependency.platform2>${javacpp.platform}</dependency.platform2>
+     *     </properties>
+     * </profile>
+     *
+     * Profile is activated if the path '${user.dir}' exists.
+     * Before the fix, the property '${user.dir}' was not substituted by system property,
+     * profile was not activated, and in turn dependency ended up with an empty default classifier,
+     * effectively ignoring os-specific dependency:
+     * org.bytedeco:cuda:10.2-7.6-1.5.2:windows-x86_64
+     *
+     * The resulting classifier is the value of '${javacpp.platform}', i.e. '${os.name}-${os.arch}' as redefined by the
+     * os-specific profiles of the root POM 'org.deeplearning4j:deeplearning4j'.
+     * It thus depends on the host the test runs on, hence the os-specific golden files.
+     */
+    @Test
+    fun `org_nd4j nd4j-cuda-10_2 1_0_0-beta6`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(testInfo, verifyMessages = false)
+        assertFiles(testInfo, root)
+    }
+
+    /**
      * This test checks that the property 'project.artifactId' in pom.xml is correctly substituted
      */
     @Test
@@ -485,14 +531,21 @@ class BuildGraphTest : BaseDRTest() {
         downloadAndAssertFiles(listOf("jna-3.0.9.jar"), root, verifyMessages = true)
     }
 
-
     /**
-     * This test checks that a non-KMP library declared in JVM+Android module won't fail dependency resolution
-     * and produce a warning instead.
-     * Such a dependency could be used in single-platform fragments later.
+     * This test checks that a KMP library declared in JVM+Android module as a dependency
+     * won't fail dependency resolution and will be resolved correctly.
+     * I.e.,`jvm` specific variant will be used instead of `commonMain`sourceSet.
+     *
+     * Note: This is exceptional behavior supported for jvm+android fragments only.
+     * For all other combinations of platforms, the standard sourceSet-visibility-based approach is used.
+     * It doesn't fit jvm+android case, because, despite jvm and android having much in common
+     * (basically everything from jvm world is available in android),
+     * those to platforms don't belong to the same intermediate platform.
+     * This way commonized `commonMain` sourceSet of a library, in general, provides way fewer symbols than
+     * jvm-specific variant does.
      */
     @Test
-    fun `org_jetbrains_androidx_lifecycle lifecycle-viewmodel-compose 2_8_0`(testInfo: TestInfo) = runDrTest {
+    fun `org_jetbrains_kotlinx kotlinx-coroutines-core 1_11_0`(testInfo: TestInfo) = runDrTest {
         val root = doTestByFile(
             testInfo,
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
@@ -500,14 +553,39 @@ class BuildGraphTest : BaseDRTest() {
             verifyMessages = false
         )
 
-        assertTheOnlyNonInfoMessage(
-            root,
-            DependencyResolutionDiagnostics.DependencyIsNotMultiplatform,
-            Severity.WARNING,
-            transitively = true
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that a non-KMP jvm library published WITH Gradle metadata and declared in JVM+Android module
+     * won't fail dependency resolution and will be correctly resolved.
+     * I.e., jvm variant will be used.
+     */
+    @Test
+    fun `com_fasterxml_jackson_core jackson-core 2_18_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL),
+            platform = setOf(ResolutionPlatform.ANDROID, ResolutionPlatform.JVM)
         )
 
-        assertFiles(testInfo, root, checkExistence = true)
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that a non-KMP jvm library published WITHOUT Gradle metadata and declared in JVM+Android module
+     * won't fail dependency resolution and will be correctly resolved.
+     * I.e., the library will be resoled from pom.xml as if it was resolved in JVM-only resolution context.
+     */
+    @Test
+    fun `org_slf4j slf4j-api 2_0_9`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL),
+            platform = setOf(ResolutionPlatform.ANDROID, ResolutionPlatform.JVM)
+        )
+
+        downloadAndAssertFiles(testInfo, root)
     }
 
     @Test
@@ -1435,7 +1513,7 @@ class BuildGraphTest : BaseDRTest() {
      * SNAPSHOT libraries are published to https://www.jetbrains.com/intellij-repository/snapshots
      */
     @Test
-    fun `com_jetbrains_intellij_platform core-impl 261_22158_182-EAP-SNAPSHOT`(testInfo: TestInfo) = runDrTest {
+    fun `com_jetbrains_intellij_platform core-impl 262_8377_35-EAP-SNAPSHOT`(testInfo: TestInfo) = runDrTest {
         doTestByFile(
             testInfo,
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_INTELLIJ_DEPS, REDIRECTOR_INTELLIJ_SNAPSHOTS)
@@ -1568,7 +1646,7 @@ class BuildGraphTest : BaseDRTest() {
      */
     @Test
     fun `resolving unspecified versions of android dependencies from BOM`(testInfo: TestInfo) = runDrTest {
-        val root = doTestByFile(
+        doTestByFile(
             testInfo,
             dependency = listOf(
                 "bom: io.opentelemetry.android:opentelemetry-android-bom:1.4.0-alpha",
@@ -2041,8 +2119,8 @@ class BuildGraphTest : BaseDRTest() {
             "Metadata error should be of type UnableToDownloadChecksums, got ${metadataError::class} instead"
         )
         assertContentEquals(
-            repositories.sortedBy { it.url },
-            metadataError.repositories.sortedBy { it.url },
+            repositories.map { it.url }.sorted(),
+            metadataError.repositoryUrls.sorted(),
         )
         assertFiles(testInfo, root)
     }
@@ -2058,6 +2136,27 @@ class BuildGraphTest : BaseDRTest() {
             scope = ResolutionScope.RUNTIME,
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_MAVEN_GOOGLE),
             verifyMessages = true
+        )
+    }
+
+    /**
+     * This test checks that lwjgl3-awt:0.2.3 is successfully resolved on all OS.
+     *
+     * It involves Maven Activation Profiles support.
+     * Property 'lwjgl.natives' is declared in os-specific profile and had to be resolved
+     * from the profile to correctly calculate transitive dependencies coordinates.
+     *
+     * Another thing that is checked is that two dependencies on the library but with different classifiers
+     * are resolved separately and both are added to the dependency graph.
+     * In particular, on macOS the library 'lwjgl3-awt:0.2.3' depends on both
+     * 'org.lwjgl:lwjgl-vulcan' without a classifier
+     * and with classifier 'natives-macos-arm64' declared in a mac-specific profile.
+     */
+    @Test
+    fun `org_lwjglx lwjgl3-awt 0_2_3`(testInfo: TestInfo) = runDrTest {
+        doTestByFile(
+            testInfo,
+            scope = ResolutionScope.RUNTIME
         )
     }
 
@@ -2244,6 +2343,42 @@ class BuildGraphTest : BaseDRTest() {
             ),
             root
         )
+    }
+
+    /**
+     * This test checks that source set visibility resolution
+     * works even if the PSM descriptor (kotlin-project-structure-metadata.json)
+     * contains variants with an empty set of visible sourceSets.
+     *
+     * Such a declaration is a mistake, but it appears in the wild.
+     * Source set visibility algorithm ignores such empty-sourceSets-variants.
+     *
+     * In particular, PSM of 'org.jetbrains.compose.material3:material3:1.12.0-alpha03'
+     * declares variants with the empty list of visible source sets. Those should be ignored.
+     *
+     * {
+     *   "name": "androidApiElements",
+     *   "sourceSet": []
+     * },
+     * {
+     *   "name": "androidRuntimeElements",
+     *   "sourceSet": []
+     * },
+     */
+    @Test
+    fun `org_jetbrains_compose_material3 material3 1_12_0-alpha03`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            platform = setOf(
+                ResolutionPlatform.JVM,
+                ResolutionPlatform.ANDROID,
+                ResolutionPlatform.IOS_ARM64,
+                ResolutionPlatform.IOS_SIMULATOR_ARM64
+            ),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_JETBRAINS_KPM_PUBLIC, REDIRECTOR_MAVEN_GOOGLE),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
     }
 
     /**
@@ -2554,6 +2689,23 @@ class BuildGraphTest : BaseDRTest() {
         )
     }
 
+    /**
+     * This test checks that dependencies are correctly resolved for a native android platform
+     */
+    @Test
+    fun `org_jetbrains_kotlinx kotlinx-io-core 0_9_0 ANDROID`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = ["org.jetbrains.kotlinx:kotlinx-io-core:0.9.0"],
+            platform = setOf(
+                ResolutionPlatform.ANDROID_ARM64,
+            ),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
+    }
+
     @Test
     fun `resolving multiplatform library for unsupported set of platforms`(testInfo: TestInfo) = runDrTest {
         val root = doTest(
@@ -2563,7 +2715,7 @@ class BuildGraphTest : BaseDRTest() {
             platform = setOf(
                 ResolutionPlatform.ANDROID,
                 ResolutionPlatform.IOS_ARM64,
-                ResolutionPlatform.ANDROID_NATIVE_ARM64,
+                ResolutionPlatform.ANDROID_ARM64,
                 ResolutionPlatform.WATCHOS_ARM64,
             ),
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL),
@@ -2576,7 +2728,7 @@ class BuildGraphTest : BaseDRTest() {
         val message = assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, Severity.ERROR)
         assertEquals(
             setOf(
-                ResolutionPlatform.ANDROID_NATIVE_ARM64,
+                ResolutionPlatform.ANDROID_ARM64,
                 ResolutionPlatform.WATCHOS_ARM64,
             ),
             message.unsupportedPlatforms
@@ -2619,6 +2771,35 @@ class BuildGraphTest : BaseDRTest() {
         val message = assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, Severity.ERROR)
         assertEquals(setOf(ResolutionPlatform.IOS_ARM64), message.unsupportedPlatforms)
         assertEquals(setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID), message.supportedPlatforms)
+    }
+
+    /**
+     * This test checks that a property with an empty value declared in pom.xml
+     * is not ignored and is successfully used for substitutions.
+     *
+     * In particular,
+     * org.apache.arrow:arrow-dataset:19.0.0 declares the following dependency in pom.xml:
+     * <dependency>
+     *   <groupId>org.apache.arrow</groupId>
+     *   <artifactId>arrow-vector</artifactId>
+     *   <classifier>${arrow.vector.classifier}</classifier>
+     *   <scope>compile</scope>
+     * </dependency>
+     * 
+     * The property 'arrow.vector.classifier' is declared in parent pom 'org.apache.arrow:arrow-java-root:19.0.0':
+     * <arrow.vector.classifier></arrow.vector.classifier>
+     *
+     * This way the dependency classifier is empty (equivalent to the unspecified classifier)
+     */
+    @Test
+    fun `org_jetbrains_kotlinx dataframe 1_0_0-Beta5`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            scope = ResolutionScope.RUNTIME,
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
     }
 
     private fun assertEquals(@Language("text") expected: String, root: DependencyNode) =

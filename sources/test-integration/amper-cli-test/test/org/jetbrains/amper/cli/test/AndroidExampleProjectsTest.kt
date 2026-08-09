@@ -9,6 +9,7 @@ import com.google.devrel.gmscore.tools.apk.arsc.ArscBlamer
 import com.google.devrel.gmscore.tools.apk.arsc.BinaryResourceFile
 import com.google.devrel.gmscore.tools.apk.arsc.BinaryResourceIdentifier
 import com.google.devrel.gmscore.tools.apk.arsc.ResourceTableChunk
+import io.opentelemetry.api.common.AttributeKey
 import org.gradle.tooling.internal.consumer.ConnectorServices
 import org.jetbrains.amper.cli.test.utils.assertStdoutContains
 import org.jetbrains.amper.cli.test.utils.getTaskOutputPath
@@ -16,24 +17,35 @@ import org.jetbrains.amper.cli.test.utils.runSlowTest
 import org.jetbrains.amper.core.extract.extractZip
 import org.jetbrains.amper.test.AmperCliResult
 import org.jetbrains.amper.test.Dirs
+import org.jetbrains.amper.test.android.AndroidTools
 import org.jf.dexlib2.DexFileFactory
 import org.jf.dexlib2.Opcodes
+import org.junit.jupiter.api.parallel.ResourceLock
 import java.nio.file.Path
 import kotlin.io.path.PathWalkOption
 import kotlin.io.path.absolutePathString
+import kotlin.io.path.copyTo
+import kotlin.io.path.copyToRecursively
 import kotlin.io.path.createDirectories
+import kotlin.io.path.createParentDirectories
+import kotlin.io.path.deleteRecursively
 import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.extension
 import kotlin.io.path.name
 import kotlin.io.path.readBytes
+import kotlin.io.path.readText
 import kotlin.io.path.walk
+import kotlin.io.path.writeText
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
+
+private const val androidSdkLicenseCacheSpanNamePrefix = "inc: run: android-sdk-license-check:"
+private val incrementalCacheStatusKey = AttributeKey.stringKey("status")
 
 class AndroidExampleProjectsTest : AmperCliTestBase() {
 
@@ -45,6 +57,18 @@ class AndroidExampleProjectsTest : AmperCliTestBase() {
             configureAndroidHome = true,
         )
         result.assertStdoutContains("1 tests successful")
+    }
+
+    /**
+     * This test checks that compile-only AAR dependencies are correctly transformed and passed to the compiler
+     */
+    @Test
+    fun `android compile only aar dependency`() = runSlowTest {
+        runCli(
+            projectDir = testProject("android/compile-only-aar-dependency"),
+            "build",
+            configureAndroidHome = true,
+        )
     }
 
     @Test
@@ -67,6 +91,18 @@ class AndroidExampleProjectsTest : AmperCliTestBase() {
         )
         val apkPath = result.getArtifactPath(taskName)
         assertClassContainsInApk("Lcom/google/common/collect/Synchronized\$SynchronizedBiMap;", apkPath)
+    }
+
+    @Test
+    fun `AAR libs jars are available on the Android compile classpath`() = runSlowTest {
+        val taskName = ":aar-libs-only:buildAndroidDebug"
+        val result = runCli(
+            projectDir = testProject("android/aar-libs-only"),
+            "task", taskName,
+            configureAndroidHome = true,
+        )
+        val apkPath = result.getArtifactPath(taskName)
+        assertClassContainsInApk("Lcom/netease/nrtc/engine/rawapi/RtcConfig;", apkPath)
     }
 
     @Test
@@ -123,6 +159,117 @@ class AndroidExampleProjectsTest : AmperCliTestBase() {
             assertContains(result.stderr, expectedError1)
         }
     }
+
+    @Test
+    @ResourceLock("android-sdk-license-cache-traces")
+    fun `SDK license check cache is hit on a repeated check`() = runSlowTest {
+        val projectDir = testProject("android/simple")
+        val androidTools = AndroidTools.getOrInstallForTests()
+        val androidSdkPath = createMinimalAndroidSdkForLicenseCacheTest(androidTools.androidSdkHome)
+        val environment = androidEnvironment(androidTools, androidSdkPath)
+        try {
+            val coldCheck = runAndroidSdkLicenseCheck(projectDir, environment)
+            assertEquals(
+                "requires-building",
+                coldCheck.telemetrySpans
+                    .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                    .attributes[incrementalCacheStatusKey],
+            )
+
+            val warmCheck = runAndroidSdkLicenseCheck(projectDir, environment)
+            assertEquals(
+                "up-to-date",
+                warmCheck.telemetrySpans
+                    .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                    .attributes[incrementalCacheStatusKey],
+            )
+        } finally {
+            androidSdkPath.deleteRecursively()
+        }
+    }
+
+    @Test
+    @ResourceLock("android-sdk-license-cache-traces")
+    fun `SDK license check cache is invalidated when a package manifest is added or removed`() = runSlowTest {
+        val projectDir = testProject("android/simple")
+        val androidTools = AndroidTools.getOrInstallForTests()
+        val androidSdkPath = createMinimalAndroidSdkForLicenseCacheTest(androidTools.androidSdkHome)
+        val environment = androidEnvironment(androidTools, androidSdkPath)
+        try {
+            val coldCheck = runAndroidSdkLicenseCheck(projectDir, environment)
+            assertEquals(
+                "requires-building",
+                coldCheck.telemetrySpans
+                    .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                    .attributes[incrementalCacheStatusKey],
+            )
+
+            val extraPackageDir = androidSdkPath / "build-tools" / "amper-license-cache-test"
+            val sourcePackageManifest = androidSdkPath / "cmdline-tools" / "latest" / "package.xml"
+            try {
+                sourcePackageManifest.copyTo((extraPackageDir / "package.xml").createParentDirectories())
+                val checkAfterAddingPackage = runAndroidSdkLicenseCheck(projectDir, environment)
+                assertEquals(
+                    "requires-building",
+                    checkAfterAddingPackage.telemetrySpans
+                        .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                        .attributes[incrementalCacheStatusKey],
+                )
+
+                val unchangedCheck = runAndroidSdkLicenseCheck(projectDir, environment)
+                assertEquals(
+                    "up-to-date",
+                    unchangedCheck.telemetrySpans
+                        .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                        .attributes[incrementalCacheStatusKey],
+                )
+            } finally {
+                extraPackageDir.deleteRecursively()
+            }
+
+            val checkAfterRemovingPackage = runAndroidSdkLicenseCheck(projectDir, environment)
+            assertEquals(
+                "requires-building",
+                checkAfterRemovingPackage.telemetrySpans
+                    .single { it.name.startsWith(androidSdkLicenseCacheSpanNamePrefix) }
+                    .attributes[incrementalCacheStatusKey],
+            )
+        } finally {
+            androidSdkPath.deleteRecursively()
+        }
+    }
+
+    private suspend fun runAndroidSdkLicenseCheck(
+        projectDir: Path,
+        environment: Map<String, String>,
+    ): AmperCliResult = runCli(
+        projectDir = projectDir,
+        "task", ":simple:checkAndroidSdkLicenseAndroid",
+        configureAndroidHome = false,
+        environment = environment,
+    )
+
+    private fun createMinimalAndroidSdkForLicenseCacheTest(sourceAndroidSdkPath: Path): Path {
+        val androidSdkPath = tempRoot / "android-sdk-license-cache-test"
+
+        // The license check only needs the command-line tools package manifest and the accepted-license files.
+        // Copying these to a private SDK keeps this test from mutating the persistent SDK shared by concurrent tests.
+        val sourcePackageManifest = sourceAndroidSdkPath / "cmdline-tools" / "latest" / "package.xml"
+        sourcePackageManifest.copyTo(
+            (androidSdkPath / "cmdline-tools" / "latest" / "package.xml").createParentDirectories(),
+        )
+        (sourceAndroidSdkPath / "licenses").copyToRecursively(
+            target = androidSdkPath / "licenses",
+            followLinks = false,
+        )
+        return androidSdkPath
+    }
+
+    private fun androidEnvironment(androidTools: AndroidTools, androidSdkPath: Path): Map<String, String> =
+        androidTools.environment() + mapOf(
+            "ANDROID_HOME" to androidSdkPath.absolutePathString(),
+            "ANDROID_SDK_ROOT" to androidSdkPath.absolutePathString(),
+        )
 
     private fun unacceptedLicenseMessage(sdkManagerPath: Path, licenseName: String) = """
         Task ':simple:checkAndroidSdkLicenseAndroid' failed: Some licenses have not been accepted in the Android SDK:
@@ -261,6 +408,38 @@ class AndroidExampleProjectsTest : AmperCliTestBase() {
             configureAndroidHome = true,
         )
         result.assertStdoutContains("2 tests successful")
+    }
+
+    @Test
+    fun `Android resources are regenerated on changes`() = runSlowTest {
+        val taskName = ":simple:buildAndroidDebug"
+        val result = runCli(
+            projectDir = testProject("android/simple"),
+            "task", taskName,
+            configureAndroidHome = true,
+        )
+
+        val stringsFile = result.projectDir / "res" / "values" / "strings.xml"
+        stringsFile.writeText(stringsFile.readText().replace("custom_string", "new_string"))
+
+        // Should fail because source usage is not renamed
+        runCli(
+            projectDir = result.projectDir,
+            "task", taskName,
+            configureAndroidHome = true,
+            expectedExitCode = 1,
+            assertEmptyStdErr = false,
+        )
+
+        val sourceFile = result.projectDir / "src" / "com" / "jetbrains" / "sample" / "app" / "MainActivity.kt"
+        sourceFile.writeText(sourceFile.readText().replace("custom_string", "new_string"))
+
+        // Should succeed
+        runCli(
+            projectDir = result.projectDir,
+            "task", taskName,
+            configureAndroidHome = true,
+        )
     }
 
 

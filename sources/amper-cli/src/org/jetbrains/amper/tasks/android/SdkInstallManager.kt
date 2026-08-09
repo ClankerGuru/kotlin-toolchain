@@ -5,7 +5,6 @@
 package org.jetbrains.amper.tasks.android
 
 import com.android.repository.api.ConsoleProgressIndicator
-import com.android.repository.api.License
 import com.android.repository.api.LocalPackage
 import com.android.repository.api.RemotePackage
 import com.android.repository.api.RepoManager
@@ -26,6 +25,7 @@ import org.jetbrains.amper.core.downloader.Downloader
 import org.jetbrains.amper.core.downloader.amperHttpClient
 import org.jetbrains.amper.core.extract.ExtractOptions
 import org.jetbrains.amper.core.extract.extractFileToCacheLocation
+import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.slf4j.LoggerFactory
 import java.io.InputStream
 import java.io.OutputStream
@@ -37,9 +37,10 @@ import kotlin.io.path.createParentDirectories
 import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.inputStream
+import kotlin.io.path.isDirectory
+import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 import kotlin.io.path.outputStream
-import kotlin.io.path.walk
 
 private const val androidRepositoryUrl = "https://dl.google.com/"
 private const val androidRepositoryBasePath = "/android/repository/"
@@ -69,25 +70,41 @@ class SdkInstallManager(private val userCacheRoot: AmperUserCacheRoot, private v
 
     suspend fun installPackage(packagePath: String): RepoPackage =
         FileMutexGroup.Default.withDoubleLock(androidSdkPath / "$packagePath.lock") {
-            val localFileSystemPackagePath = packagePath
-                .split(";")
-                .fold(androidSdkPath) { path, component -> path.resolve(component) }
-
-            if (localFileSystemPackagePath.exists()) {
-                val packageManifest = localFileSystemPackagePath / "package.xml"
-                if (packageManifest.exists()) {
-                    packageManifest.readRepository().localPackage
-                } else {
-                    packagePath.emptyLocalPackage()
-                }
-            } else {
-                installPackage(packagePath, localFileSystemPackagePath)
-            }
+            // An already-installed package may be stored under the exact requested path, or under a
+            // minor-versioned variant of it (see [selectBestMatchingPackagePath]).
+            findInstalledPackage(packagePath) ?: installPackageFromRemote(packagePath)
         }
 
-    private suspend fun installPackage(packagePath: String, localPackagePath: Path): RepoPackage {
-        val pkg =
-            packages().remotePackage.firstOrNull { it.path == packagePath } ?: error("Package $packagePath not found")
+    private fun findInstalledPackage(packagePath: String): RepoPackage? {
+        val installedPackagePath = resolveInstalledPackagePath(packagePath) ?: return null
+        val packageManifest = installedPackagePath.toLocalPath() / "package.xml"
+        return if (packageManifest.exists()) {
+            packageManifest.readRepository().localPackage
+        } else {
+            installedPackagePath.emptyLocalPackage()
+        }
+    }
+
+    /**
+     * Returns the package path of an already-installed package matching [packagePath] (exactly or as
+     * a minor-versioned variant), or null if no matching package is installed.
+     */
+    private fun resolveInstalledPackagePath(packagePath: String): String? {
+        val parentPrefix = packagePath.split(";").dropLast(1)
+        val parentDir = parentPrefix.fold(androidSdkPath) { dir, component -> dir.resolve(component) }
+        if (!parentDir.exists()) return null
+        val installedPackagePaths = parentDir.listDirectoryEntries()
+            .filter { it.isDirectory() }
+            .map { (parentPrefix + it.name).joinToString(";") }
+        return selectBestMatchingPackagePath(packagePath, installedPackagePaths)
+    }
+
+    private suspend fun installPackageFromRemote(packagePath: String): RepoPackage {
+        val remotePackages = packages().remotePackage
+        val resolvedPackagePath = selectBestMatchingPackagePath(packagePath, remotePackages.map { it.path })
+            ?: error("Package $packagePath not found")
+        val pkg = remotePackages.first { it.path == resolvedPackagePath }
+        val localPackagePath = resolvedPackagePath.toLocalPath()
         val url = androidRepositoryUrlBuilder.appendPathSegments(pkg.archive.complete.url).build()
         val path = Downloader.downloadFileToCacheLocation(url.toString(), userCacheRoot)
         val cachePath = extractFileToCacheLocation(path, userCacheRoot, ExtractOptions.STRIP_ROOT)
@@ -95,6 +112,9 @@ class SdkInstallManager(private val userCacheRoot: AmperUserCacheRoot, private v
         cachePath.copyToRecursively(localPackagePath, followLinks = true)
         return writePackageXml(pkg, localPackagePath)
     }
+
+    private fun String.toLocalPath(): Path =
+        split(";").fold(androidSdkPath) { dir, component -> dir.resolve(component) }
 
     suspend fun installSystemImage(packagePath: String): RepoPackage =
         FileMutexGroup.Default.withDoubleLock(androidSdkPath / "$packagePath.lock") {
@@ -145,14 +165,10 @@ class SdkInstallManager(private val userCacheRoot: AmperUserCacheRoot, private v
     private suspend fun HttpClient.getRepository(url: Url): Repository =
         get(url).bodyAsChannel().toInputStream().use { it.unmarshal<Repository>() }
 
-    fun findUnacceptedSdkLicenses(): List<License> = androidSdkPath
-        .walk()
-        .filter { it.name == "package.xml" }
-        .map { it.readRepository().localPackage.license }
-        .filterNot { license -> license.checkAccepted(androidSdkPath) }
-        .distinct()
-        .sorted()
-        .toList()
+    suspend fun findUnacceptedSdkLicenseIds(incrementalCache: IncrementalCache): List<String> =
+        AndroidSdkLicenseChecker(androidSdkPath, incrementalCache) { packageManifest ->
+            packageManifest.readRepository().localPackage.license
+        }.findUnacceptedLicenseIds()
 
     private fun writePackageXml(pkg: RemotePackage, localPackagePath: Path): LocalPackage {
         val localPackage = LocalPackageImpl.create(pkg)
@@ -202,4 +218,25 @@ class SdkInstallManager(private val userCacheRoot: AmperUserCacheRoot, private v
     }
 
     private val logger = LoggerFactory.getLogger(javaClass)
+}
+
+/**
+ * Selects from [available] the package path that best matches [requested].
+ *
+ * An exact match is preferred. Otherwise, a minor-versioned variant of [requested] is accepted
+ * (e.g. `platforms;android-37.0` for the requested `platforms;android-37`), picking the highest
+ * available minor version. This is required because recent Android platforms are published only
+ * under a minor-versioned name - there is no plain `platforms;android-37` in the SDK repository.
+ *
+ * Unrelated variants such as extension levels (e.g. `...-ext19`) or codenames are never matched.
+ */
+internal fun selectBestMatchingPackagePath(requested: String, available: Collection<String>): String? {
+    if (requested in available) return requested
+    val minorVersionRegex = Regex("${Regex.escape(requested)}\\.(\\d+)")
+    return available
+        .mapNotNull { candidate ->
+            minorVersionRegex.matchEntire(candidate)?.let { match -> candidate to match.groupValues[1].toInt() }
+        }
+        .maxByOrNull { it.second }
+        ?.first
 }

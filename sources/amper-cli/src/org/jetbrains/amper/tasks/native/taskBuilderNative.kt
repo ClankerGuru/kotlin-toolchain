@@ -7,12 +7,11 @@ package org.jetbrains.amper.tasks.native
 import org.jetbrains.amper.compilation.KotlinCompilationType
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.frontend.AmperModule
-import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.fragmentsTargeting
 import org.jetbrains.amper.frontend.isDescendantOf
-import org.jetbrains.amper.tasks.CommonFragmentTaskType
 import org.jetbrains.amper.tasks.CommonTaskType
+import org.jetbrains.amper.tasks.LinkTaskType
 import org.jetbrains.amper.tasks.ModuleTaskTypes
 import org.jetbrains.amper.tasks.ProjectTasksBuilder
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.getTaskOutputPath
@@ -50,18 +49,17 @@ fun ProjectTasksBuilder.setupNativeTasks() {
                 taskName = cinteropTaskName,
                 jdkProvider = context.jdkProvider,
                 processRunner = context.processRunner,
+                ignorePlatformFailures = cinteropGenSettings.ignorePlatformFailures,
             )
         )
     }
 
-    allFragments().forEach { fragment ->
-        if (fragment.cinteropPath == null) {
-            return@forEach
+    allModules().withEach {
+        if (!module.canHaveCinterop()) {
+            return@withEach
         }
-        if (fragment is LeafFragment) {
-            // No need to commonize anything for the leaf fragments
-            return@forEach
-        }
+
+        val taskName = ModuleTaskTypes.CommonizeCinterop.getTaskName(module)
         tasks.registerTask(
             CommonizeCInteropKlibsTask(
                 buildOutputRoot = context.buildOutputRoot,
@@ -70,8 +68,8 @@ fun ProjectTasksBuilder.setupNativeTasks() {
                 incrementalCache = context.incrementalCache,
                 processRunner = context.processRunner,
                 tempRoot = context.projectTempRoot,
-                fragment = fragment,
-                taskName = CommonFragmentTaskType.CommonizeCinterop.getTaskName(fragment),
+                module = module,
+                taskName = taskName,
             ),
             dependsOn = [CommonizeNativeDistributionTask.TASK_NAME],
         )
@@ -190,7 +188,7 @@ fun ProjectTasksBuilder.setupNativeTasks() {
                     terminal = context.terminal,
                     processRunner = context.processRunner,
                 ),
-                NativeTaskType.Link.getTaskName(module, platform, isTest = false, buildType)
+                LinkTaskType.getTaskName(module, platform, isTest = false, buildType)
             )
         }
 
@@ -212,7 +210,7 @@ fun ProjectTasksBuilder.setupNativeTasks() {
                     terminal = context.terminal,
                     processRunner = context.processRunner,
                 ),
-                NativeTaskType.Link.getTaskName(module, platform, isTest = true, buildType)
+                LinkTaskType.getTaskName(module, platform, isTest = true, buildType)
             )
         }
 }
@@ -222,6 +220,8 @@ private fun needsLinkedExecutable(module: AmperModule, isTest: Boolean) =
 
 private fun getNativeLinkTaskName(platform: Platform, module: AmperModule, isTest: Boolean, buildType: BuildType) =
     getNativeLinkTaskDetails(platform, module, isTest, buildType).first
+
+internal fun AmperModule.canHaveCinterop() = fragments.any { it.cinteropPath != null }
 
 private fun getNativeLinkTaskDetails(
     platform: Platform,
@@ -238,7 +238,7 @@ private fun getNativeLinkTaskDetails(
         ) to KotlinCompilationType.IOS_FRAMEWORK
 
     else ->
-        NativeTaskType.Link.getTaskName(module, platform, isTest, buildType) to KotlinCompilationType.BINARY
+        LinkTaskType.getTaskName(module, platform, isTest, buildType) to KotlinCompilationType.BINARY
 }
 
 enum class NativeTaskType(
@@ -247,5 +247,4 @@ enum class NativeTaskType(
 ) : TaskNameFactory.LeafPlatform {
     CompileKLib("compile", "compiling"),
     Cinterop("cinterop", "processing cinterop definitions"),
-    Link("link", "linking"),
 }

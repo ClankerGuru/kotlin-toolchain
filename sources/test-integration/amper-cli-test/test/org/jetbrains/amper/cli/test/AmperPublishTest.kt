@@ -8,9 +8,14 @@ import com.sun.net.httpserver.BasicAuthenticator
 import org.bouncycastle.openpgp.api.OpenPGPCertificate
 import org.bouncycastle.openpgp.api.bc.BcOpenPGPApi
 import org.jetbrains.amper.cli.test.utils.assertContainsRelativeFiles
+import org.jetbrains.amper.cli.test.utils.assertErrors
+import org.jetbrains.amper.cli.test.utils.assertStdoutContains
+import org.jetbrains.amper.cli.test.utils.assertStdoutDoesNotContain
+import org.jetbrains.amper.cli.test.utils.assertWarnings
 import org.jetbrains.amper.cli.test.utils.getTaskOutputPath
 import org.jetbrains.amper.cli.test.utils.runSlowTest
 import org.jetbrains.amper.core.extract.extractZip
+import org.jetbrains.amper.frontend.schema.Checksum
 import org.jetbrains.amper.frontend.schema.DefaultVersions
 import org.jetbrains.amper.test.assertEqualsWithDiff
 import org.jetbrains.amper.test.server.Request
@@ -22,6 +27,7 @@ import java.util.*
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.copyToRecursively
 import kotlin.io.path.createDirectories
+import kotlin.io.path.deleteRecursively
 import kotlin.io.path.div
 import kotlin.io.path.inputStream
 import kotlin.io.path.listDirectoryEntries
@@ -57,6 +63,7 @@ class AmperPublishTest : AmperCliTestBase() {
             "artifactName/2.2/artifactName-2.2-javadoc.jar",
             "artifactName/2.2/artifactName-2.2-sources.jar",
             "artifactName/2.2/artifactName-2.2.jar",
+            "artifactName/2.2/artifactName-2.2.module",
             "artifactName/2.2/artifactName-2.2.pom",
             "artifactName/maven-metadata-local.xml",
         )
@@ -66,6 +73,11 @@ class AmperPublishTest : AmperCliTestBase() {
             <?xml version="1.0" encoding="UTF-8"?>
             <project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
                 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <!-- This module was also published with a richer model, Gradle metadata, -->
+              <!-- which should be used instead. Do not delete the following line which -->
+              <!-- is to indicate to Gradle or any Gradle module metadata file consumer -->
+              <!-- that they should prefer consuming it instead. -->
+              <!-- do_not_remove: published-with-gradle-metadata -->
               <modelVersion>4.0.0</modelVersion>
               <groupId>amper.test.jvm-publish</groupId>
               <artifactId>artifactName</artifactId>
@@ -138,6 +150,49 @@ class AmperPublishTest : AmperCliTestBase() {
     }
 
     @Test
+    fun `publish to maven local is incremental`() = runSlowTest {
+        val projectDir = testProject("jvm-publish")
+        val mavenLocalForTest = createTempMavenLocalDir()
+        val groupDir = mavenLocalForTest.resolve("amper/test/jvm-publish")
+
+        val resultInitialPublish = runCli(
+            projectDir = projectDir,
+            "publish", "mavenLocal",
+            amperJvmArgs = listOf(mavenRepoLocalJvmArg(mavenLocalForTest)),
+            configureAndroidHome = true,
+        )
+        resultInitialPublish.assertStdoutContains("Module 'jvm-publish' published to Maven local")
+
+        groupDir.assertContainsRelativeFiles(
+            "artifactName/2.2/_remote.repositories",
+            "artifactName/2.2/artifactName-2.2-javadoc.jar",
+            "artifactName/2.2/artifactName-2.2-sources.jar",
+            "artifactName/2.2/artifactName-2.2.jar",
+            "artifactName/2.2/artifactName-2.2.module",
+            "artifactName/2.2/artifactName-2.2.pom",
+            "artifactName/maven-metadata-local.xml",
+        )
+
+        val resultCachedPublish = runCli(
+            projectDir = projectDir,
+            "publish", "mavenLocal",
+            amperJvmArgs = listOf(mavenRepoLocalJvmArg(mavenLocalForTest)),
+            configureAndroidHome = true,
+        )
+        resultCachedPublish.assertStdoutDoesNotContain("Module 'jvm-publish' published to Maven local")
+
+        groupDir.deleteRecursively()
+
+        val resultPublishWithCacheMiss = runCli(
+            projectDir = projectDir,
+            "publish", "mavenLocal",
+            amperJvmArgs = listOf(mavenRepoLocalJvmArg(mavenLocalForTest)),
+            configureAndroidHome = true,
+        )
+        resultPublishWithCacheMiss.assertStdoutContains("Module 'jvm-publish' published to Maven local")
+    }
+
+    @Test
     fun `publish to maven local (with signing)`() = runSlowTest {
         val mavenLocalForTest = createTempMavenLocalDir()
         val groupDir = mavenLocalForTest.resolve("amper/test/jvm-publish-with-signing")
@@ -160,6 +215,8 @@ class AmperPublishTest : AmperCliTestBase() {
             "artifactName/2.2/artifactName-2.2-sources.jar.asc",
             "artifactName/2.2/artifactName-2.2.jar",
             "artifactName/2.2/artifactName-2.2.jar.asc",
+            "artifactName/2.2/artifactName-2.2.module",
+            "artifactName/2.2/artifactName-2.2.module.asc",
             "artifactName/2.2/artifactName-2.2.pom",
             "artifactName/2.2/artifactName-2.2.pom.asc",
             "artifactName/maven-metadata-local.xml",
@@ -204,40 +261,89 @@ class AmperPublishTest : AmperCliTestBase() {
         groupDir.assertContainsRelativeFiles(
             "artifactName/2.2/artifactName-2.2-javadoc.jar",
             "artifactName/2.2/artifactName-2.2-javadoc.jar.asc",
-            "artifactName/2.2/artifactName-2.2-javadoc.jar.asc.md5",
-            "artifactName/2.2/artifactName-2.2-javadoc.jar.asc.sha1",
-            "artifactName/2.2/artifactName-2.2-javadoc.jar.asc.sha256",
-            "artifactName/2.2/artifactName-2.2-javadoc.jar.asc.sha512",
+            "artifactName/2.2/artifactName-2.2-javadoc.jar.md5",
+            "artifactName/2.2/artifactName-2.2-javadoc.jar.sha1",
+            "artifactName/2.2/artifactName-2.2-sources.jar",
+            "artifactName/2.2/artifactName-2.2-sources.jar.asc",
+            "artifactName/2.2/artifactName-2.2-sources.jar.md5",
+            "artifactName/2.2/artifactName-2.2-sources.jar.sha1",
+            "artifactName/2.2/artifactName-2.2.jar",
+            "artifactName/2.2/artifactName-2.2.jar.asc",
+            "artifactName/2.2/artifactName-2.2.jar.md5",
+            "artifactName/2.2/artifactName-2.2.jar.sha1",
+            "artifactName/2.2/artifactName-2.2.module",
+            "artifactName/2.2/artifactName-2.2.module.asc",
+            "artifactName/2.2/artifactName-2.2.module.md5",
+            "artifactName/2.2/artifactName-2.2.module.sha1",
+            "artifactName/2.2/artifactName-2.2.pom",
+            "artifactName/2.2/artifactName-2.2.pom.asc",
+            "artifactName/2.2/artifactName-2.2.pom.md5",
+            "artifactName/2.2/artifactName-2.2.pom.sha1",
+        )
+
+        assertSignatureIsValid(
+            dataFile = groupDir.resolve("artifactName/2.2/artifactName-2.2.jar"),
+            signatureFile = groupDir.resolve("artifactName/2.2/artifactName-2.2.jar.asc"),
+            verificationCertificate = testPgpKey,
+        )
+        assertSignatureIsValid(
+            dataFile = groupDir.resolve("artifactName/2.2/artifactName-2.2-sources.jar"),
+            signatureFile = groupDir.resolve("artifactName/2.2/artifactName-2.2-sources.jar.asc"),
+            verificationCertificate = testPgpKey,
+        )
+        assertSignatureIsValid(
+            dataFile = groupDir.resolve("artifactName/2.2/artifactName-2.2.pom"),
+            signatureFile = groupDir.resolve("artifactName/2.2/artifactName-2.2.pom.asc"),
+            verificationCertificate = testPgpKey,
+        )
+    }
+
+    @Test
+    fun `prepare maven central bundle with all checksums`() = runSlowTest {
+        val openPgpApi = BcOpenPGPApi()
+        val testPgpKey = openPgpApi.generateKey().signOnlyKey().build()
+
+        val result = runCli(
+            projectDir = testProject("jvm-publish-all-checksums"),
+            "package", "--format=maven-central-bundle",
+            environment = mapOf("KOTLIN_TOOLCHAIN_SIGNING_KEY" to testPgpKey.toAsciiArmoredString()),
+        )
+
+        val zipBundle = result
+            .getTaskOutputPath(":jvm-publish-all-checksums:prepareMavenCentralBundle")
+            .resolve("jvm-publish-all-checksums-central-bundle.zip")
+
+        val bundleDir = tempRoot.resolve("jvm-publish-all-checksums-central-bundle").also { it.createDirectories() }
+        extractZip(zipBundle, bundleDir, stripRoot = false)
+
+        val groupDir = bundleDir.resolve("amper/test/jvm-publish-all-checksums")
+        groupDir.assertContainsRelativeFiles(
+            "artifactName/2.2/artifactName-2.2-javadoc.jar",
+            "artifactName/2.2/artifactName-2.2-javadoc.jar.asc",
             "artifactName/2.2/artifactName-2.2-javadoc.jar.md5",
             "artifactName/2.2/artifactName-2.2-javadoc.jar.sha1",
             "artifactName/2.2/artifactName-2.2-javadoc.jar.sha256",
             "artifactName/2.2/artifactName-2.2-javadoc.jar.sha512",
             "artifactName/2.2/artifactName-2.2-sources.jar",
             "artifactName/2.2/artifactName-2.2-sources.jar.asc",
-            "artifactName/2.2/artifactName-2.2-sources.jar.asc.md5",
-            "artifactName/2.2/artifactName-2.2-sources.jar.asc.sha1",
-            "artifactName/2.2/artifactName-2.2-sources.jar.asc.sha256",
-            "artifactName/2.2/artifactName-2.2-sources.jar.asc.sha512",
             "artifactName/2.2/artifactName-2.2-sources.jar.md5",
             "artifactName/2.2/artifactName-2.2-sources.jar.sha1",
             "artifactName/2.2/artifactName-2.2-sources.jar.sha256",
             "artifactName/2.2/artifactName-2.2-sources.jar.sha512",
             "artifactName/2.2/artifactName-2.2.jar",
             "artifactName/2.2/artifactName-2.2.jar.asc",
-            "artifactName/2.2/artifactName-2.2.jar.asc.md5",
-            "artifactName/2.2/artifactName-2.2.jar.asc.sha1",
-            "artifactName/2.2/artifactName-2.2.jar.asc.sha256",
-            "artifactName/2.2/artifactName-2.2.jar.asc.sha512",
             "artifactName/2.2/artifactName-2.2.jar.md5",
             "artifactName/2.2/artifactName-2.2.jar.sha1",
             "artifactName/2.2/artifactName-2.2.jar.sha256",
             "artifactName/2.2/artifactName-2.2.jar.sha512",
+            "artifactName/2.2/artifactName-2.2.module",
+            "artifactName/2.2/artifactName-2.2.module.asc",
+            "artifactName/2.2/artifactName-2.2.module.md5",
+            "artifactName/2.2/artifactName-2.2.module.sha1",
+            "artifactName/2.2/artifactName-2.2.module.sha256",
+            "artifactName/2.2/artifactName-2.2.module.sha512",
             "artifactName/2.2/artifactName-2.2.pom",
             "artifactName/2.2/artifactName-2.2.pom.asc",
-            "artifactName/2.2/artifactName-2.2.pom.asc.md5",
-            "artifactName/2.2/artifactName-2.2.pom.asc.sha1",
-            "artifactName/2.2/artifactName-2.2.pom.asc.sha256",
-            "artifactName/2.2/artifactName-2.2.pom.asc.sha512",
             "artifactName/2.2/artifactName-2.2.pom.md5",
             "artifactName/2.2/artifactName-2.2.pom.sha1",
             "artifactName/2.2/artifactName-2.2.pom.sha256",
@@ -291,6 +397,7 @@ class AmperPublishTest : AmperCliTestBase() {
             "artifactName/2.2/_remote.repositories",
             "artifactName/2.2/artifactName-2.2-javadoc.jar",
             "artifactName/2.2/artifactName-2.2.jar",
+            "artifactName/2.2/artifactName-2.2.module",
             "artifactName/2.2/artifactName-2.2.pom",
             "artifactName/maven-metadata-local.xml",
         )
@@ -300,6 +407,11 @@ class AmperPublishTest : AmperCliTestBase() {
             <?xml version="1.0" encoding="UTF-8"?>
             <project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
                 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <!-- This module was also published with a richer model, Gradle metadata, -->
+              <!-- which should be used instead. Do not delete the following line which -->
+              <!-- is to indicate to Gradle or any Gradle module metadata file consumer -->
+              <!-- that they should prefer consuming it instead. -->
+              <!-- do_not_remove: published-with-gradle-metadata -->
               <modelVersion>4.0.0</modelVersion>
               <groupId>amper.test.jvm-publish-custom-pom</groupId>
               <artifactId>artifactName</artifactId>
@@ -361,65 +473,90 @@ class AmperPublishTest : AmperCliTestBase() {
             "jvm-lib/1.2.3/_remote.repositories",
             "jvm-lib/1.2.3/jvm-lib-1.2.3-javadoc.jar",
             "jvm-lib/1.2.3/jvm-lib-1.2.3.jar",
+            "jvm-lib/1.2.3/jvm-lib-1.2.3.module",
             "jvm-lib/1.2.3/jvm-lib-1.2.3.pom",
             "jvm-lib/maven-metadata-local.xml",
             "kmp-lib-android/1.2.3/_remote.repositories",
             "kmp-lib-android/1.2.3/kmp-lib-android-1.2.3-javadoc.jar",
             "kmp-lib-android/1.2.3/kmp-lib-android-1.2.3-sources.jar",
+            "kmp-lib-android/1.2.3/kmp-lib-android-1.2.3.aar",
+            "kmp-lib-android/1.2.3/kmp-lib-android-1.2.3.module",
             "kmp-lib-android/1.2.3/kmp-lib-android-1.2.3.pom",
             "kmp-lib-android/maven-metadata-local.xml",
             "kmp-lib-iosarm64/1.2.3/_remote.repositories",
             "kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3-javadoc.jar",
             "kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3-sources.jar",
             "kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3.klib",
+            "kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3.module",
             "kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3.pom",
             "kmp-lib-iosarm64/maven-metadata-local.xml",
             "kmp-lib-js/1.2.3/_remote.repositories",
             "kmp-lib-js/1.2.3/kmp-lib-js-1.2.3-javadoc.jar",
             "kmp-lib-js/1.2.3/kmp-lib-js-1.2.3-sources.jar",
             "kmp-lib-js/1.2.3/kmp-lib-js-1.2.3.klib",
+            "kmp-lib-js/1.2.3/kmp-lib-js-1.2.3.module",
             "kmp-lib-js/1.2.3/kmp-lib-js-1.2.3.pom",
             "kmp-lib-js/maven-metadata-local.xml",
             "kmp-lib-jvm/1.2.3/_remote.repositories",
             "kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3-javadoc.jar",
             "kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3-sources.jar",
             "kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3.jar",
+            "kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3.module",
             "kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3.pom",
             "kmp-lib-jvm/maven-metadata-local.xml",
             "kmp-lib-linuxx64/1.2.3/_remote.repositories",
             "kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3-javadoc.jar",
             "kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3-sources.jar",
             "kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3.klib",
+            "kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3.module",
             "kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3.pom",
             "kmp-lib-linuxx64/maven-metadata-local.xml",
             "kmp-lib-wasmjs/1.2.3/_remote.repositories",
             "kmp-lib-wasmjs/1.2.3/kmp-lib-wasmjs-1.2.3-javadoc.jar",
             "kmp-lib-wasmjs/1.2.3/kmp-lib-wasmjs-1.2.3-sources.jar",
             "kmp-lib-wasmjs/1.2.3/kmp-lib-wasmjs-1.2.3.klib",
+            "kmp-lib-wasmjs/1.2.3/kmp-lib-wasmjs-1.2.3.module",
             "kmp-lib-wasmjs/1.2.3/kmp-lib-wasmjs-1.2.3.pom",
             "kmp-lib-wasmjs/maven-metadata-local.xml",
             "kmp-lib-wasmwasi/1.2.3/_remote.repositories",
             "kmp-lib-wasmwasi/1.2.3/kmp-lib-wasmwasi-1.2.3-javadoc.jar",
             "kmp-lib-wasmwasi/1.2.3/kmp-lib-wasmwasi-1.2.3-sources.jar",
             "kmp-lib-wasmwasi/1.2.3/kmp-lib-wasmwasi-1.2.3.klib",
+            "kmp-lib-wasmwasi/1.2.3/kmp-lib-wasmwasi-1.2.3.module",
             "kmp-lib-wasmwasi/1.2.3/kmp-lib-wasmwasi-1.2.3.pom",
             "kmp-lib-wasmwasi/maven-metadata-local.xml",
             "kmp-lib/1.2.3/_remote.repositories",
+            "kmp-lib/1.2.3/kmp-lib-1.2.3-sources.jar",
+            "kmp-lib/1.2.3/kmp-lib-1.2.3.jar",
+            "kmp-lib/1.2.3/kmp-lib-1.2.3.module",
             "kmp-lib/1.2.3/kmp-lib-1.2.3.pom",
             "kmp-lib/maven-metadata-local.xml",
             "main-lib/1.2.3/_remote.repositories",
             "main-lib/1.2.3/main-lib-1.2.3-javadoc.jar",
             "main-lib/1.2.3/main-lib-1.2.3-sources.jar",
             "main-lib/1.2.3/main-lib-1.2.3.jar",
+            "main-lib/1.2.3/main-lib-1.2.3.module",
             "main-lib/1.2.3/main-lib-1.2.3.pom",
             "main-lib/maven-metadata-local.xml",
         )
+
+        // Each platform POM must declare the variant of the multiplatform dependency that this very platform
+        // resolves to, because consumers of a platform POM cannot select a variant themselves (see KTC-5650).
+        assertPomDeclaresCoroutinesVariant("kmp-lib-jvm/1.2.3/kmp-lib-jvm-1.2.3.pom", "kotlinx-coroutines-core-jvm", groupDir)
+        assertPomDeclaresCoroutinesVariant("kmp-lib-js/1.2.3/kmp-lib-js-1.2.3.pom", "kotlinx-coroutines-core-js", groupDir)
+        assertPomDeclaresCoroutinesVariant("kmp-lib-linuxx64/1.2.3/kmp-lib-linuxx64-1.2.3.pom", "kotlinx-coroutines-core-linuxx64", groupDir)
+        assertPomDeclaresCoroutinesVariant("kmp-lib-iosarm64/1.2.3/kmp-lib-iosarm64-1.2.3.pom", "kotlinx-coroutines-core-iosarm64", groupDir)
 
         val pom = groupDir / "main-lib/1.2.3/main-lib-1.2.3.pom"
         assertEquals(expected = """
             <?xml version="1.0" encoding="UTF-8"?>
             <project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
                 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <!-- This module was also published with a richer model, Gradle metadata, -->
+              <!-- which should be used instead. Do not delete the following line which -->
+              <!-- is to indicate to Gradle or any Gradle module metadata file consumer -->
+              <!-- that they should prefer consuming it instead. -->
+              <!-- do_not_remove: published-with-gradle-metadata -->
               <modelVersion>4.0.0</modelVersion>
               <groupId>amper.test.jvm-publish-multimodule</groupId>
               <artifactId>main-lib</artifactId>
@@ -508,7 +645,7 @@ class AmperPublishTest : AmperCliTestBase() {
             amperJvmArgs = listOf(mavenRepoLocalJvmArg(mavenLocalForTest)),
             configureAndroidHome = true,
         )
-        assertTrue { result.stdout.contains("1.0-SNAPSHOT") }
+        result.assertStdoutContains("Module 'main-lib' published to Maven local")
 
         // Consume 'main-lib' from mavenLocal in project `jvm-consume-mavenLocal`
         runCli(
@@ -546,23 +683,59 @@ class AmperPublishTest : AmperCliTestBase() {
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha512",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha512",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha512",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module.md5",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module.sha1",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha512",
+            "amper/test/jvm-publish/artifactName/maven-metadata.xml",
+            "amper/test/jvm-publish/artifactName/maven-metadata.xml.md5",
+            "amper/test/jvm-publish/artifactName/maven-metadata.xml.sha1",
+        )
+    }
+
+    @Test
+    fun `publish to remote repo without auth - all checksums`(testReporter: TestReporter) = runSlowTest {
+        val www = tempRoot.resolve("www-root").also { it.createDirectories() }
+
+        val requestHistory = withFileServer(www, testReporter) { baseUrl ->
+            publishJvmProject("2.3", baseUrl, overrideChecksums = Checksum.entries)
+        }
+        assertPublishedArtifacts(
+            repoRoot = www,
+            requestHistory = requestHistory,
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-javadoc.jar",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-javadoc.jar.md5",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-javadoc.jar.sha1",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-javadoc.jar.sha256",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-javadoc.jar.sha512",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-sources.jar",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-sources.jar.md5",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-sources.jar.sha1",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-sources.jar.sha256",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3-sources.jar.sha512",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.jar",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.jar.md5",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.jar.sha1",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.jar.sha256",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.jar.sha512",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.module",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.module.md5",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.module.sha1",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.module.sha256",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.module.sha512",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.pom",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.pom.md5",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.pom.sha1",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.pom.sha256",
+            "amper/test/jvm-publish/artifactName/2.3/artifactName-2.3.pom.sha512",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml.md5",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml.sha1",
@@ -584,28 +757,21 @@ class AmperPublishTest : AmperCliTestBase() {
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-javadoc.jar.sha512",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2-sources.jar.sha512",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.jar.sha512",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module.md5",
+            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.module.sha1",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.md5",
             "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha1",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha256",
-            "amper/test/jvm-publish/artifactName/2.2/artifactName-2.2.pom.sha512",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml.md5",
             "amper/test/jvm-publish/artifactName/maven-metadata.xml.sha1",
-            "amper/test/jvm-publish/artifactName/maven-metadata.xml.sha256",
-            "amper/test/jvm-publish/artifactName/maven-metadata.xml.sha512",
         )
     }
 
@@ -614,7 +780,7 @@ class AmperPublishTest : AmperCliTestBase() {
         requestHistory: RequestHistory,
         vararg expectedArtifactsPaths: String,
     ) {
-        // We check the requests before the files, so that, when a missing file is reported, we know the requests were
+        // We check the requests before the files so that when a missing file is reported, we know the requests were
         // correct, and we can check other causes.
         val expectedRequests = expectedArtifactsPaths.map { Request("PUT", "/$it") }
         val actualRequests = requestHistory.requests.filter { it.method == "PUT" }.sortedBy { it.path }
@@ -708,6 +874,11 @@ class AmperPublishTest : AmperCliTestBase() {
                         <updated>TIMESTAMP</updated>
                       </snapshotVersion>
                       <snapshotVersion>
+                        <extension>module</extension>
+                        <value>$lastVersion</value>
+                        <updated>TIMESTAMP</updated>
+                      </snapshotVersion>
+                      <snapshotVersion>
                         <extension>pom</extension>
                         <value>$lastVersion</value>
                         <updated>TIMESTAMP</updated>
@@ -731,15 +902,86 @@ class AmperPublishTest : AmperCliTestBase() {
             """.trimIndent(), metadataXml)
     }
 
-    private suspend fun publishJvmProject(version: String, repoUrl: String) {
+    private suspend fun publishJvmProject(
+        version: String,
+        repoUrl: String,
+        overrideChecksums: List<Checksum>? = null,
+    ) {
+        val projectDir = testProject("jvm-publish")
+        val moduleYaml = projectDir.resolve("module.yaml")
+        moduleYaml.writeText(moduleYaml.readText()
+            .replace("REPO_URL", repoUrl)
+            .replace("2.2", version)
+            .let { moduleYamlText ->
+                if (overrideChecksums != null) {
+                    val checksumsList = overrideChecksums.joinToString(", ") { it.schemaValue }
+                    moduleYamlText.replace("#{{ADDITIONAL_PUBLISHING_SETTINGS}}", "checksums: [$checksumsList]")
+                } else {
+                    moduleYamlText
+                }
+            }
+        )
         runCli(
-            projectDir = testProject("jvm-publish"),
+            projectDir = projectDir,
             "publish", "repoId",
-            modifyProjectBeforeRun = { root ->
-                val moduleYaml = root.resolve("module.yaml")
-                moduleYaml.writeText(moduleYaml.readText().replace("REPO_URL", repoUrl).replace("2.2", version))
-            },
             amperJvmArgs = listOf(mavenRepoLocalJvmArg(createTempMavenLocalDir()))
+        )
+    }
+
+    @Test
+    fun `broken publish credentials are not diagnosed when reading the project model`() = runSlowTest {
+        val projectDir = testProject("jvm-publish-broken-credentials")
+
+        // Reading the project model must not fail nor report anything about the broken publishing-only credentials,
+        // because they are only needed when actually publishing to the corresponding repositories.
+        runCli(projectDir = projectDir, "show", "settings", "--all-modules").apply {
+            assertErrors(/*no errors*/)
+            assertWarnings(/*no warnings*/)
+        }
+    }
+
+    @Test
+    fun `publish fails with missing credentials file`() = runSlowTest {
+        val projectDir = testProject("jvm-publish-broken-credentials")
+
+        val result = runCli(
+            projectDir = projectDir,
+            "publish", "repoWithMissingCredentialsFile",
+            expectedExitCode = 1,
+            assertEmptyStdErr = false,
+        )
+
+        // The credentials of the other (not requested) repository must not be diagnosed.
+        result.assertErrors(
+            "${projectDir / "module.yaml"}:9:13: " +
+                    "Credentials file `${projectDir / "missing.properties"}` does not exist.",
+            "Task ':jvm-publish-broken-credentials:publishToRepoWithMissingCredentialsFile' failed: " +
+                    "Unable to get credentials for publishing, see errors above",
+        )
+    }
+
+    @Test
+    fun `publish fails with missing credentials keys`() = runSlowTest {
+        val projectDir = testProject("jvm-publish-broken-credentials")
+
+        val result = runCli(
+            projectDir = projectDir,
+            "publish", "repoWithMissingCredentialsKeys",
+            expectedExitCode = 1,
+            assertEmptyStdErr = false,
+        )
+
+        val moduleYaml = projectDir / "module.yaml"
+        val credentialsFile = projectDir / "p.properties"
+        val availableKeys = "[`some.other.password`, `some.other.username`]"
+        // The credentials of the other (not requested) repository must not be diagnosed.
+        result.assertErrors(
+            "$moduleYaml:18:20: Credentials file `$credentialsFile` does not have the key `scratch.username`. " +
+                    "Available keys are: $availableKeys",
+            "$moduleYaml:19:20: Credentials file `$credentialsFile` does not have the key `scratch.password`. " +
+                    "Available keys are: $availableKeys",
+            "Task ':jvm-publish-broken-credentials:publishToRepoWithMissingCredentialsKeys' failed: " +
+                    "Unable to get credentials for publishing, see errors above",
         )
     }
 
@@ -759,5 +1001,18 @@ class AmperPublishTest : AmperCliTestBase() {
                 .replace(Regex("<updated>\\d+</updated>"), "<updated>TIMESTAMP</updated>")
                 .replace(Regex("<timestamp>[\\d.]+</timestamp>"), "<timestamp>TIMESTAMP</timestamp>"),
         )
+    }
+
+    /**
+     * Asserts that the POM at [pomRelativePath] declares exactly one dependency on kotlinx-coroutines-core, using
+     * the given [expectedArtifactId] (the artifact ID of the variant that matches this POM's platform).
+     */
+    private fun assertPomDeclaresCoroutinesVariant(pomRelativePath: String, expectedArtifactId: String, groupDir: Path) {
+        val pom = (groupDir / pomRelativePath).readText()
+        val declaredArtifactIds = Regex("<artifactId>(kotlinx-coroutines-core[^<]*)</artifactId>")
+            .findAll(pom)
+            .map { it.groupValues[1] }
+            .toList()
+        assertEquals(listOf(expectedArtifactId), declaredArtifactIds, "Unexpected dependency in $pomRelativePath:\n$pom")
     }
 }

@@ -6,7 +6,6 @@ package org.jetbrains.amper.cli.test
 
 import org.jetbrains.amper.cli.test.utils.assertErrors
 import org.jetbrains.amper.cli.test.utils.assertLogContains
-import org.jetbrains.amper.cli.test.utils.assertSomeStderrLineContains
 import org.jetbrains.amper.cli.test.utils.assertStderrContains
 import org.jetbrains.amper.cli.test.utils.assertStdoutContains
 import org.jetbrains.amper.cli.test.utils.assertStdoutDoesNotContain
@@ -281,15 +280,25 @@ class PluginsTest : AmperCliTestBase() {
         )
 
         r.assertStderrContains("Unresolved reference 'Konfig'")
-
-        val app3 = r.projectDir / "app3" / "module.yaml"
         r.assertStdoutContains(
             """
-            Plugin `build-konfig` is not enabled, but has some explicit configuration.
-            ╰─ Values explicitly set at:
-               ├─ $app3:6:5
-               ╰─ $app3:9:5
-        """.trimIndent()
+            |    ╭─ WARNING: Plugin `build-konfig` is not enabled, but has some explicit configuration.
+            |    ├── Values explicitly set at:
+            |    │   ╭─ app3${File.separator}module.yaml:6:5
+            |    │   │
+            |    │   │     ⌄⌄⌄⌄⌄⌄⌄
+            |    │ 6 │     config:
+            |    │ 7 │       hello: foo
+            |    │ 8 │       bye: bar
+            |    │   │ ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+            |    │   ╰─
+            |    │   ╭─ app3${File.separator}module.yaml:9:5
+            |    │   │
+            |    │ 9 │     packageName: com.example
+            |    │   │     ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+            |    │   ╰─
+            |    ╰─
+            """.trimMargin()
         )
     }
 
@@ -383,8 +392,23 @@ class PluginsTest : AmperCliTestBase() {
         )
 
         with(result) {
-            assertSomeStderrLineContains("project.yaml:6:5: Plugin module `existing-but-not-included` is not included in the project `modules` list")
-            assertSomeStderrLineContains("project.yaml:7:5: Plugin module `non-existing` is not found")
+            val projectYaml = result.projectDir / "project.yaml"
+            assertStderrContains("""
+            |    ╭─ ERROR: Plugin module `existing-but-not-included` is not included in the project `modules` list
+            |    │ → $projectYaml:6:5
+            |    │
+            |  6 │   - existing-but-not-included
+            |    │     ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+            |    ╰─
+            """.trimMargin())
+            assertStderrContains("""
+            |    ╭─ ERROR: Plugin module `non-existing` is not found
+            |    │ → $projectYaml:7:5
+            |    │
+            |  7 │   - non-existing
+            |    │     ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+            |    ╰─
+            """.trimMargin())
             // May be changed in the future, beware
             assertNotEquals(
                 illegal = true,
@@ -418,9 +442,9 @@ class PluginsTest : AmperCliTestBase() {
                 "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:5:3: Expected a value: `Task {..}`",
                 "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:6:22: Unexpected custom YAML type tag",
                 "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:6:3: Expected a value: `Task {..}`",
-                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:8:13: The task action function specifier `com.example.nonExistentTask` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: <none>",
-                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:10:13: The task action function specifier `com.example.nonExistentTask` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: <none>",
-                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:4:13: Missing task action function specifier. Add the `!<fully-qualified-task-action-function-name>` YAML type tag to the mapping. Available task action functions: <none>",
+                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:8:13: The task action function specifier `com.example.nonExistentTask` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: `<none>`",
+                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:10:13: The task action function specifier `com.example.nonExistentTask` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: `<none>`",
+                "${projectDir / "invalid-plugin-yaml" / "plugin.yaml"}:4:13: Missing task action function specifier. Add the `!<fully-qualified-task-action-function-name>` YAML type tag to the mapping. Available task action functions: `<none>`",
                 "${projectDir / "plugin-deprecated-api" / "plugin.yaml"}:5:5: `markOutputsAs` per-task property is deprecated and no longer has any effect. " +
                         "Use the top-level `generated:` block instead and put your generated output in the corresponding category, e.g., `sources`, `resources`, etc. " +
                         "The actual output path can be referenced from there using the `\${tasks.<your-task-name>.action.<parameter-name>}` syntax.",
@@ -527,18 +551,18 @@ class PluginsTest : AmperCliTestBase() {
                 "${pluginYaml}:32:5: Cannot assign to property `taskOutputDir` – it is a built-in property available for reference only",
                 "${pluginYaml}:18:11: Expected `Dependency.Maven ( maven-coordinates )`, but got `sequence []`",
                 "${pluginYaml}:34:1: Cannot assign to property `module` – it is a built-in property available for reference only",
-                "${pluginYaml}:17:11: Referencing `markOutputsAs` is not allowed",
+                "${pluginYaml}:17:13: Referencing `markOutputsAs` is not allowed",
                 "${pluginYaml}:14:11: Maven coordinates should not contain slashes",
                 "${pluginYaml}:15:11: Maven coordinates `one-part` should contain at least two parts separated by `:`, but got `1`",
-                "${pluginYaml}:11:16: Referencing `module` is not allowed",
+                "${pluginYaml}:11:18: Referencing `module` is not allowed",
                 "${pluginYaml}:12:16: The value of type `mapping {string : Element}` cannot be assigned to the type `Nested`",
                 "${pluginYaml}:6:17: The value of type `string` cannot be assigned to the type `boolean`",
                 "${pluginYaml}:9:13: The value of type `Settings` cannot be assigned to the type `path`",
-                "${pluginYaml}:7:23: The value of type `boolean` cannot be used in string interpolation",
+                "${pluginYaml}:7:64: The value of type `boolean` cannot be used in string interpolation",
                 "${pluginYaml}:4:13: No value for required task action parameters: `int`, `classpath`.",
-                "${pluginYaml}:19:24: Unable to find reference's starting element `unknownRoot` in the current context",
-                "${pluginYaml}:19:24: Unable to resolve `missing` on a non-object type `string`",
-                "${pluginYaml}:19:24: Unable to resolve `unknown`: no such property is found in type `Settings`",
+                "${pluginYaml}:19:93: Unable to find reference's starting element `unknownRoot` in the current context",
+                "${pluginYaml}:19:56: Unable to resolve `missing` on a non-object type `string`",
+                "${pluginYaml}:19:82: Unable to resolve `unknown`: no such property is found in type `Settings`",
                 "${pluginYaml}:10:20: The value of type `path | null` cannot be assigned to the type `integer | null`",
                 "${pluginYaml}:20:7: Unknown property `unknownProperty1` (inferred type `string`) in `someAction`",
                 "${pluginYaml}:21:7: Unknown property `unknownProperty2` (inferred type `integer`) in `someAction`",
@@ -546,7 +570,7 @@ class PluginsTest : AmperCliTestBase() {
                 "${pluginYaml}:23:7: Unknown property `unknownProperty4` (inferred type `list [Dependency.Maven]`) in `someAction`",
                 "${pluginYaml}:24:7: Unknown property `unknownProperty5` (inferred type `string`) in `someAction`",
                 "${pluginYaml}:25:7: Unknown property `unknownProperty6` (inferred type `<undefined-type>`) in `someAction`",
-                "${pluginYaml}:25:25: Referencing `settings` is not allowed",
+                "${pluginYaml}:25:34: Referencing `settings` is not allowed",
                 "${pluginYaml}:26:7: Unknown property `unknownProperty7` (inferred type `KotlinVersion | null`) in `someAction`",
                 "${pluginYaml}:28:7: Unknown property `unknownProperty8` (inferred type `path`) in `someAction`",
                 "${pluginYaml}:29:7: Unknown property `unknownProperty9` (inferred type `path`) in `someAction`",
@@ -581,7 +605,7 @@ class PluginsTest : AmperCliTestBase() {
                    ├─ $pluginYaml:11:14
                    ╰─ $pluginYaml:12:11
                 """.trimIndent(),
-                "${pluginYaml}:15:11: Accessing properties/keys on the nullable type `Nested | null` is not allowed.",
+                "${pluginYaml}:15:43: Accessing properties/keys on the nullable type `Nested | null` is not allowed.",
                 "failed to read Kotlin project model, refer to the errors above",
             )
         }
@@ -651,9 +675,9 @@ class PluginsTest : AmperCliTestBase() {
             assertEmptyStdErr = false,
             expectedExitCode = 1,
         ).assertErrors(
-            "${pluginYaml}:6:19: Referencing `processors` is not allowed",
-            "${pluginYaml}:5:24: Referencing `publishing` is not allowed",
-            "${pluginYaml}:4:21: Referencing `settings` is not allowed",
+            "${pluginYaml}:6:48: Referencing `processors` is not allowed",
+            "${pluginYaml}:5:42: Referencing `publishing` is not allowed",
+            "${pluginYaml}:4:30: Referencing `settings` is not allowed",
             "failed to read Kotlin project model, refer to the errors above",
         )
     }
@@ -773,7 +797,7 @@ class PluginsTest : AmperCliTestBase() {
         )
         val plugin2Yaml = r1.projectDir / "unregistered-plugin-2" / "plugin.yaml"
         r3.assertErrors(
-            "$plugin2Yaml:3:13: The task action function specifier `nonExistedType` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: <none>",
+            "$plugin2Yaml:3:13: The task action function specifier `nonExistedType` doesn't correspond to any available `@TaskAction`-annotated top-level functions. Available task action functions: `<none>`",
             "Task ':unregistered-plugin-2:buildAmperPluginInfo' failed: `plugin.yaml` processing failed, see the errors above.",
         )
         r3.assertStderrContains("Task ':unregistered-plugin-2:buildAmperPluginInfo' failed: `plugin.yaml` processing failed, see the errors above.")

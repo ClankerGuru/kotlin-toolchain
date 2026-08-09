@@ -6,7 +6,6 @@ package org.jetbrains.amper.frontend.helpers
 
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.ModuleTasksPart
-import org.jetbrains.amper.frontend.RepositoriesModulePart
 import org.jetbrains.amper.frontend.api.DerivedValueTrace
 import org.jetbrains.amper.frontend.api.SchemaNode
 import org.jetbrains.amper.frontend.api.isDefault
@@ -73,19 +72,32 @@ internal fun AmperModule.prettyPrintForGoldFile(printDefaults: Boolean = false):
         }
     }
 
-    val repositories = parts[RepositoriesModulePart::class.java]?.mavenRepositories
-    if (!repositories.isNullOrEmpty()) {
-        appendLine("Repositories:")
-        repositories.forEach {
+    if (mavenResolveRepositories.isNotEmpty()) {
+        appendLine("Repositories for resolution:")
+        mavenResolveRepositories.forEach {
             appendLine("  - id: ${it.id}")
             appendLine("    url: ${it.url}")
-            appendLine("    publish: ${it.publish}")
-            appendLine("    resolve: ${it.resolve}")
-            appendLine("    username: ${it.userName}")
-            appendLine("    password: ${it.password}")
+            it.credentials?.let { (password, userName) ->
+                appendLine("    username: $userName")
+                appendLine("    password: $password")
+            }
+        }
+    }
+    if (mavenPublishRepositories.isNotEmpty()) {
+        appendLine("Repositories for publication:")
+        mavenPublishRepositories.forEach {
+            appendLine("  - id: ${it.id}")
+            appendLine("    url: ${it.url}")
+            it.credentialsSource?.let { credentialsSource ->
+                appendLine("    credentialsSource:")
+                appendLine("      file: ${credentialsSource.file}")
+                appendLine("      userNameKey: ${credentialsSource.usernameKey}")
+                appendLine("      passwordKey: ${credentialsSource.passwordKey}")
+            }
         }
     }
 
+    @Suppress("DEPRECATION")
     val taskSettingsMap = parts[ModuleTasksPart::class.java]?.settings ?: emptyMap()
     if (taskSettingsMap.isNotEmpty()) {
         appendLine("Task:")

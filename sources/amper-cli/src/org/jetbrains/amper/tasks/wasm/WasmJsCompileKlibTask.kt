@@ -6,7 +6,7 @@ package org.jetbrains.amper.tasks.wasm
 
 import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.KotlinCompilationType
 import org.jetbrains.amper.compilation.KotlinUserSettings
@@ -82,6 +82,7 @@ internal class WasmJsCompileKlibTask(
             additionalSourceRoots,
             moduleName,
             compilationType,
+            buildType,
             include,
         )
 }

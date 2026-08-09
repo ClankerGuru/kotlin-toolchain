@@ -7,13 +7,13 @@ package org.jetbrains.amper.frontend.tree
 import org.jetbrains.amper.frontend.api.Default
 import org.jetbrains.amper.frontend.api.DefaultTrace
 import org.jetbrains.amper.frontend.api.Trace
-import org.jetbrains.amper.frontend.api.TraceableEnum
 import org.jetbrains.amper.frontend.api.TraceableString
+import org.jetbrains.amper.frontend.api.TraceableValue
 import org.jetbrains.amper.frontend.contexts.DefaultContext
 import org.jetbrains.amper.frontend.types.SchemaObjectDeclaration
 import org.jetbrains.amper.frontend.types.SchemaType
+import org.jetbrains.amper.frontend.types.SchemaValueWrappingInfo
 import org.jetbrains.amper.stdlib.collections.associateByNotNull
-import java.io.File
 import java.nio.file.Path
 
 /**
@@ -21,7 +21,7 @@ import java.nio.file.Path
  */
 internal fun createDefault(property: SchemaObjectDeclaration.Property): RefinedKeyValue? {
     val default = property.default ?: return null
-    val value = default.toTreeValue(property.type, DefaultTrace)
+    val value = default.toTreeValue(property.type, DefaultTrace, property.wrappingInfo)
     return RefinedKeyValue(DefaultTrace, value, property, DefaultTrace)
 }
 
@@ -31,8 +31,12 @@ private fun createDefaultProperties(declaration: SchemaObjectDeclaration): Map<S
         valueTransform = ::createDefault,
     )
 
-internal fun Default.toTreeValue(type: SchemaType, trace: Trace): RefinedTreeNode = when (this) {
-    is Default.Static -> toTreeValue(type, trace)
+internal fun Default.toTreeValue(
+    type: SchemaType,
+    trace: Trace,
+    wrappingInfo: SchemaValueWrappingInfo? = null,
+): RefinedTreeNode = when (this) {
+    is Default.Static -> toTreeValue(type, trace, wrappingInfo)
     is Default.NestedObject -> {
         check(type is SchemaType.ObjectType)
         check(type.declaration.properties.all { it.default != null }) {
@@ -40,22 +44,31 @@ internal fun Default.toTreeValue(type: SchemaType, trace: Trace): RefinedTreeNod
         }
         RefinedMappingNode(createDefaultProperties(type.declaration), type.declaration, trace, TypeLevelDefaultContexts)
     }
-    is Default.Reference -> ReferenceNode(referencedPath, type, transform, trace, TypeLevelDefaultContexts)
+    is Default.Reference -> ReferenceNode(
+        referencedPath.map { TraceableString(it, trace) }, type, transform, trace, TypeLevelDefaultContexts
+    )
 }
 
-fun Default.Static.toTreeValue(type: SchemaType, trace: Trace): RefinedTreeNode {
+fun Default.Static.toTreeValue(
+    type: SchemaType,
+    trace: Trace,
+    wrappingInfo: SchemaValueWrappingInfo? = null,
+): RefinedTreeNode {
     // TODO: Clean the `when` up here, because not all the values are possible now that the schema is generated.
     //  or even better - get rid of the untyped `Any` in the `Static.value` at all.
-    val value = value
+
+    // TODO: Remove this unwrapping madness when defaults are reworked
+    //  Unwrap traceable is still needed because reference resolution creates static defaults
+    val value = wrappingInfo?.unwrapValue?.invoke(value) ?: value.unwrapTraceable()
     return if (value == null) {
-        check(type.isMarkedNullable) { "Null default is specified for non-nullable $type" }
+        check(type.isMarkedNullable) {
+            "Null default is specified for non-nullable $type"
+        }
         NullLiteralNode(trace, TypeLevelDefaultContexts)
     } else when (type) {
         is SchemaType.BooleanType -> BooleanNode(value as Boolean, trace, TypeLevelDefaultContexts)
         is SchemaType.EnumType -> EnumNode(
             when (value) {
-                // TODO: Remove this `TraceableEnum` check when defaults are reworked
-                is TraceableEnum<*> -> value.value.name
                 is Enum<*> -> value.name
                 is String -> value
                 else -> error("Invalid enum default: $value")
@@ -66,22 +79,24 @@ fun Default.Static.toTreeValue(type: SchemaType, trace: Trace): RefinedTreeNode 
         is SchemaType.PathType -> PathNode(
             when (value) {
                 is Path -> value
-                // TODO: These `File` values come from the Maven compat layer. Try to move the conversion up a level
-                is File -> value.toPath()
                 else -> error("Invalid path default: $value")
             }, trace, TypeLevelDefaultContexts,
         )
         is SchemaType.StringType -> StringNode(
-            // TODO: Remove this `TraceableString` check when defaults are reworked
-            if (value is TraceableString) value.value else value as String,
-            type.semantics, trace, TypeLevelDefaultContexts,
+            value as String, type.semantics, trace, TypeLevelDefaultContexts,
         )
         is SchemaType.ListType -> {
             check(value is List<*>)
             check(value.isEmpty() || type.elementType is SchemaType.ScalarType) {
                 "Non-empty lists as defaults are allowed only for lists with scalar element types"
             }
-            val children = value.map { Default.Static(it).toTreeValue(type.elementType, trace) }
+            val children = value.map {
+                Default.Static(it).toTreeValue(
+                    type.elementType,
+                    trace,
+                    (wrappingInfo as? SchemaValueWrappingInfo.List)?.elementInfo,
+                )
+            }
             RefinedListNode(children, trace, TypeLevelDefaultContexts)
         }
         is SchemaType.MapType -> {
@@ -97,5 +112,7 @@ fun Default.Static.toTreeValue(type: SchemaType, trace: Trace): RefinedTreeNode 
         SchemaType.UndefinedType -> error("Defaults for UndefinedType are unexpected.")
     }
 }
+
+private fun Any?.unwrapTraceable(): Any? = if (this is TraceableValue<*>) value else this
 
 private val TypeLevelDefaultContexts = listOf(DefaultContext.TypeLevel)

@@ -8,14 +8,12 @@ import org.jetbrains.amper.buildinfo.AmperBuild
 
 fun String.doCapitalize() = replaceFirstChar { it.titlecase() }
 
-val AmperModule.mavenResolveRepositories: List<RepositoriesModulePart.Repository>
-    get() = mavenRepositories.filter { it.resolve }
-
-val AmperModule.mavenPublishRepositories: List<RepositoriesModulePart.Repository>
-    get() = mavenRepositories.filter { it.publish }
-
-private val AmperModule.mavenRepositories: List<RepositoriesModulePart.Repository>
-    get() = parts.find<RepositoriesModulePart>()?.mavenRepositories ?: emptyList()
+fun getComposeHotReloadVersion(module: AmperModule): String? {
+    val jvmFragment = module.leafFragments
+        .firstOrNull { it.platform == Platform.JVM && !it.isTest }
+        ?: return null
+    return jvmFragment.settings.compose.experimental.hotReload.version
+}
 
 /**
  * Simple class to associate enum values by some string key.

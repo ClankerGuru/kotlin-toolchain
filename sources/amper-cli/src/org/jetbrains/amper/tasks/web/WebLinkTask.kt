@@ -6,19 +6,21 @@ package org.jetbrains.amper.tasks.web
 
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
+import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.KotlinCompilationType
 import org.jetbrains.amper.compilation.KotlinUserSettings
 import org.jetbrains.amper.compilation.ResolvedCompilerPlugin
+import org.jetbrains.amper.compilation.compiler.downloadKotlinCompiler
 import org.jetbrains.amper.compilation.downloadCompilerPlugins
 import org.jetbrains.amper.compilation.kotlinModuleName
 import org.jetbrains.amper.compilation.serializableKotlinSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -29,19 +31,18 @@ import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.frontend.jdkSettings
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.incrementalcache.executeForFiles
 import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.LoggingProcessOutputListener
-import org.jetbrains.amper.processes.runJava
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.SourceRoot
-import org.jetbrains.amper.tasks.TaskOutputRoot
 import org.jetbrains.amper.tasks.TaskResult
+import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
 import org.jetbrains.amper.tasks.identificationPhrase
 import org.jetbrains.amper.tasks.native.filterKLibs
 import org.jetbrains.amper.telemetry.setListAttribute
@@ -50,7 +51,6 @@ import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
-import kotlin.io.path.Path
 import kotlin.io.path.pathString
 
 internal abstract class WebLinkTask(
@@ -58,12 +58,12 @@ internal abstract class WebLinkTask(
     override val platform: Platform,
     private val userCacheRoot: AmperUserCacheRoot,
     private val jdkProvider: JdkProvider,
-    private val taskOutputRoot: TaskOutputRoot,
+    private val buildOutputRoot: AmperBuildOutputRoot,
     private val incrementalCache: IncrementalCache,
     override val taskName: TaskName,
     private val tempRoot: AmperProjectTempRoot,
     override val isTest: Boolean,
-    override val buildType: BuildType? = null,
+    override val buildType: BuildType,
     private val processRunner: ProcessRunner,
     /**
      * The name of the task that produces the klib for the sources of this module.
@@ -74,7 +74,7 @@ internal abstract class WebLinkTask(
      */
     private val kotlinArtifactsDownloader: KotlinArtifactsDownloader =
         KotlinArtifactsDownloader(userCacheRoot, incrementalCache),
-) : BuildTask {
+) : ArtifactTaskBase(), BuildTask {
 
     abstract val expectedPlatform: Platform
 
@@ -83,9 +83,20 @@ internal abstract class WebLinkTask(
         require(platform.isDescendantOf(expectedPlatform))
     }
 
+    private val compiledWebArtifact by CompiledWebArtifact(
+        buildOutputRoot = buildOutputRoot,
+        module = module,
+        platform = platform,
+        isTest = isTest,
+        buildType = buildType,
+    )
+
+    val taskOutputRoot
+        get() = compiledWebArtifact.path
+
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): Result {
         val fragments = module.fragments.filter {
             it.platforms.contains(platform) && it.isTest == isTest
@@ -109,7 +120,7 @@ internal abstract class WebLinkTask(
         if (includeArtifact == null && isTest) {
             // We may skip linking for test specifically if there's no compiled code in the fragments.
             // Libraries are of no interest here because they can't contain any tests
-            logger.info("No test code was found compiled for ${fragments.identificationPhrase()}, skipping linking")
+            logger.debug("No test code was found compiled for ${fragments.identificationPhrase()}, skipping linking")
             return Result(
                 linkedBinary = null,
             )
@@ -128,24 +139,27 @@ internal abstract class WebLinkTask(
 
         val inputs = compiledKLibs + listOfNotNull(includeArtifact)
 
-
         val artifact = incrementalCache.executeForFiles(
             key = taskName.id.value,
             inputValues = mapOf(
                 "kotlin.settings" to Json.encodeToString<KotlinUserSettings>(kotlinUserSettings),
-                "task.output.root" to taskOutputRoot.path.pathString,
+                "task.output.root" to taskOutputRoot.pathString,
             ),
             inputFiles = inputs,
         ) {
-            cleanDirectory(taskOutputRoot.path)
+            if (!kotlinUserSettings.compileIncrementally) { // we keep compiler outputs to update incrementally
+                compiledWebArtifact.kotlinCompilerOutputRoot.clean()
+                compiledWebArtifact.kotlinIcDataDir.clean()
+            }
 
-            val artifactPath = taskOutputRoot.path
+            val artifactPath = compiledWebArtifact.kotlinCompilerOutputRoot
 
             compileSources(
                 jdk,
                 kotlinUserSettings = kotlinUserSettings,
                 librariesPaths = externalKLibs + inputs,
                 includeArtifact = includeArtifact,
+                compileIncrementally = kotlinUserSettings.compileIncrementally,
             )
 
             listOf(artifactPath)
@@ -156,14 +170,17 @@ internal abstract class WebLinkTask(
         )
     }
 
+    context(_: ProblemReporter)
     private suspend fun compileSources(
         jdk: Jdk,
         kotlinUserSettings: KotlinUserSettings,
         librariesPaths: List<Path>,
         includeArtifact: Path?,
+        compileIncrementally: Boolean,
     ) {
-        val compilerJars = kotlinArtifactsDownloader.downloadKotlinCompilerEmbeddable(
+        val compiler = kotlinArtifactsDownloader.downloadKotlinCompiler(
             version = kotlinUserSettings.compilerVersion,
+            jdk = jdk,
         )
         val compilerPlugins = kotlinArtifactsDownloader.downloadCompilerPlugins(
             plugins = kotlinUserSettings.compilerPlugins,
@@ -173,37 +190,33 @@ internal abstract class WebLinkTask(
             kotlinUserSettings = kotlinUserSettings,
             compilerPlugins = compilerPlugins,
             libraryPaths = librariesPaths,
-            outputPath = taskOutputRoot.path,
+            outputPath = compiledWebArtifact.kotlinCompilerOutputRoot,
             friendPaths = emptyList(),
             fragments = emptyList(),
             sourceFiles = emptyList(),
             additionalSourceRoots = emptyList(),
             moduleName = module.kotlinModuleName(isTest),
             compilationType = KotlinCompilationType.BINARY,
+            buildType = buildType,
             include = includeArtifact,
+            cacheDirectory = compiledWebArtifact.kotlinIcDataDir.takeIf {
+                compileIncrementally && buildType == BuildType.Debug
+            },
         )
 
         if (isTest) {
             logger.debug("Linking ${expectedPlatform.name} test executable for module '${module.userReadableName}' on platform '${platform.pretty}'...")
         } else {
-            logger.info("Linking ${expectedPlatform.name} '${platform.pretty}' executable for module '${module.userReadableName}'...")
+            logger.infoNoConsole("Linking ${platform.pretty} executable for module '${module.userReadableName}'...")
         }
         spanBuilder("kotlin-${expectedPlatform.name.lowercase()}-link")
             .setAmperModule(module)
             .setAttribute("compiler-version", kotlinUserSettings.compilerVersion)
             .setListAttribute("compiler-args", compilerArgs)
             .use {
-                logger.info("Linking Kotlin ${expectedPlatform.name} for module '${module.userReadableName}'...")
-                val result = processRunner.runJava(
-                    jdk = jdk,
-                    workingDir = Path("."),
-                    mainClass = "org.jetbrains.kotlin.cli.js.K2JSCompiler",
-                    classpath = compilerJars,
-                    programArgs = compilerArgs,
-                    jvmArgs = emptyList(),
-                    argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
-                    outputListener = LoggingProcessOutputListener(logger),
-                )
+                val result = context(processRunner) {
+                    compiler.compileJs(compilerArgs = compilerArgs, argsMode = ArgsMode.ArgFile(tempRoot = tempRoot))
+                }
                 if (result.exitCode != 0) {
                     userReadableError("Kotlin ${expectedPlatform.name} linking failed (see errors above)")
                 }
@@ -221,7 +234,9 @@ internal abstract class WebLinkTask(
         additionalSourceRoots: List<SourceRoot>,
         moduleName: String,
         compilationType: KotlinCompilationType,
+        buildType: BuildType,
         include: Path?,
+        cacheDirectory: Path?,
     ): List<String>
 
     class Result(

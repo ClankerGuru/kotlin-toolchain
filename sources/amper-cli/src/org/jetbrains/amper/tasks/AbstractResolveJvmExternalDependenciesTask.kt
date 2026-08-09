@@ -18,7 +18,6 @@ import org.jetbrains.amper.frontend.dr.resolver.MavenCoordinatesExt
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.dr.resolver.toDrMavenCoordinates
 import org.jetbrains.amper.frontend.jdkSettings
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.frontend.schema.UnscopedBomDependency
 import org.jetbrains.amper.frontend.schema.UnscopedDependency
 import org.jetbrains.amper.frontend.schema.UnscopedExternalMavenDependency
@@ -46,7 +45,8 @@ internal abstract class AbstractResolveJvmExternalDependenciesTask(
 
     protected open val incrementalCacheKey: String get() = taskName.id.value
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val repositories = module.mavenResolveRepositories.map { it.toRepository() }.distinct()
         
         val externalUnscopedDependencies = getMavenCoordinatesToResolve()

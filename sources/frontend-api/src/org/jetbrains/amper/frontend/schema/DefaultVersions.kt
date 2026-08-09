@@ -13,20 +13,24 @@ package org.jetbrains.amper.frontend.schema
 annotation class DiscouragedDirectDefaultVersionAccess
 
 /**
- * Default versions used in settings. These values are automatically updated via `syncVersions.main.kts`.
+ * Default versions used in settings. These values are automatically updated via `do syncVersions`.
  * The /*managed_default*/ markers are used to find the version.
+ *
+ * **IMPORTANT** If you add a new version here, also add configure the `syncVersions` command in `project-commands`
+ * accordingly.
  */
 @DiscouragedDirectDefaultVersionAccess
 object DefaultVersions {
 
-    /*managed_default*/ val compose = "1.10.3"
-    /*managed_default*/ val composeHotReload = "1.1.1"
+    /*managed_default*/ val compose = "1.11.1"
+    /*managed_default*/ val composeHotReload = "1.2.0"
+    /*managed_default*/ val dataframe = "1.0.0-Beta5"
     /*managed_default*/ val jdk = 21
     /*managed_default*/ val junitPlatform = "6.0.3"
     /*managed_default*/ val kotlin = "2.3.21"
     /*managed_default*/ val kotlinxRpc = "0.10.2"
-    /*managed_default*/ val kotlinxSerialization = "1.10.0"
-    /*managed_default*/ val ksp = "2.3.7"
+    /*managed_default*/ val kotlinxSerialization = "1.11.0"
+    /*managed_default*/ val ksp = "2.3.9"
     /*managed_default*/ val ktor = "3.4.3"
     /*managed_default*/ val lombok = "1.18.46"
     /*managed_default*/ val springBoot = "4.0.6"

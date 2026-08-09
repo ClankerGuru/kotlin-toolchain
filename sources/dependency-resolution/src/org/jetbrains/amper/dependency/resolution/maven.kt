@@ -59,19 +59,20 @@ import org.jetbrains.amper.dependency.resolution.diagnostics.asMessage
 import org.jetbrains.amper.dependency.resolution.diagnostics.hasErrors
 import org.jetbrains.amper.dependency.resolution.files.produceFileWithDoubleLockAndHash
 import org.jetbrains.amper.dependency.resolution.maven.resolvePom
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.AvailableAt
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Capability
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Dependency
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Module
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Variant
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Version
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.parseMetadata
-import org.jetbrains.amper.dependency.resolution.metadata.json.projectStructure.KotlinProjectStructureMetadata
-import org.jetbrains.amper.dependency.resolution.metadata.json.projectStructure.parseKmpLibraryMetadata
 import org.jetbrains.amper.dependency.resolution.metadata.xml.Project
 import org.jetbrains.amper.dependency.resolution.metadata.xml.localRepository
 import org.jetbrains.amper.dependency.resolution.metadata.xml.parseSettings
 import org.jetbrains.amper.telemetry.use
+import org.jetbrains.gradle.module.metadata.format.AvailableAt
+import org.jetbrains.gradle.module.metadata.format.Capability
+import org.jetbrains.gradle.module.metadata.format.Dependency
+import org.jetbrains.gradle.module.metadata.format.Module
+import org.jetbrains.gradle.module.metadata.format.Variant
+import org.jetbrains.gradle.module.metadata.format.Version
+import org.jetbrains.gradle.module.metadata.format.parseMetadata
+import org.jetbrains.kotlin.metadata.format.projectStructure.KotlinProjectStructureMetadata
+import org.jetbrains.kotlin.metadata.format.projectStructure.SourceSet
+import org.jetbrains.kotlin.metadata.format.projectStructure.parseKmpLibraryMetadata
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
@@ -871,7 +872,7 @@ class MavenDependencyImpl internal constructor(
                             this,
                             extra = DependencyResolutionBundle.message(
                                 "extra.repositories",
-                                settings.repositories.joinToString()
+                                settings.repositoryUrls.joinToString()
                             ),
                         )
                     )
@@ -893,7 +894,7 @@ class MavenDependencyImpl internal constructor(
                                 this,
                                 extra = DependencyResolutionBundle.message(
                                     "extra.repositories",
-                                    settings.repositories.joinToString()
+                                    settings.repositoryUrls.joinToString()
                                 ),
                             )
                         )
@@ -910,7 +911,7 @@ class MavenDependencyImpl internal constructor(
             if (state < getTargetState(level, transitive)) {
                 metadataResolutionFailureMessage = UnableToResolveDependency(
                     coordinates = this.coordinates,
-                    repositories = context.settings.repositories,
+                    repositoryUrls = context.settings.repositoryUrls,
                     resolutionLevel = level,
                     childMessages = pom.diagnosticsReporter.getMessages() + moduleFile.diagnosticsReporter.getMessages(),
                 )
@@ -925,7 +926,7 @@ class MavenDependencyImpl internal constructor(
         }
 
     private fun getTargetDownloadState(downloadSources: Boolean): DownloadState =
-        if (downloadSources) DownloadState.WITHOUT_SOURCES else DownloadState.COMPLETE
+        if (downloadSources) DownloadState.COMPLETE else DownloadState.WITHOUT_SOURCES
 
     private fun resetMetadataDiagnostics() {
         metadataResolutionFailureMessage = null
@@ -1098,9 +1099,20 @@ class MavenDependencyImpl internal constructor(
                 }
             }
         } else {
-            // Regular library
-            if (context.settings.platforms.size == 1) {
-                val platform = context.settings.platforms.single()
+            // Single platform (or jvm+android) context
+            if (context.settings.platforms.size == 1
+                // [KTC-4474] Supporting JVM dependencies in jvm+android fragments.
+                || context.settings.platforms == setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID))
+            {
+                val platform =
+                    if (context.settings.platforms == setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID))
+                        // Even if the KMP library has a commonMain sourceSet resolvable in the jvm+android context,
+                        // we should not use it because it could contain fewer symbols than jvm-specific variant
+                        // which is still suitable for both platforms.
+                        ResolutionPlatform.JVM
+                    else
+                        context.settings.platforms.single()
+
                 val validVariants = resolveVariants(moduleMetadata, context.settings, platform)
 
                 if (validVariants.isEmpty()) {
@@ -1303,7 +1315,7 @@ class MavenDependencyImpl internal constructor(
     }
 
     private fun Dependency.toMavenDependencyConstraint(context: Context): MavenDependencyConstraintImpl? {
-        return version?.let { context.createOrReuseDependencyConstraint(group, module, version) }
+        return version?.let { context.createOrReuseDependencyConstraint(group, module, it) }
     }
 
     private fun Dependency.toMavenDependency(
@@ -1407,7 +1419,7 @@ class MavenDependencyImpl internal constructor(
             // An empty version of transitive dependency might be resolved from some BOM file from the dependency graph
             null
         } else {
-            val resolvedVersion = version.resolve()
+            val resolvedVersion = version!!.resolve()
             if (resolvedVersion == null) {
                 reportError(DependencyResolutionBundle.message("version.attributes.not.defined"))
                 return null
@@ -1444,7 +1456,7 @@ class MavenDependencyImpl internal constructor(
                     this,
                     extra = DependencyResolutionBundle.message(
                         "extra.repositories",
-                        context.settings.repositories.joinToString()
+                        context.settings.repositoryUrls.joinToString()
                     ),
                     overrideSeverity = Severity.WARNING.takeIf { level != ResolutionLevel.NETWORK },
                 )
@@ -1533,6 +1545,7 @@ class MavenDependencyImpl internal constructor(
                 return
             }
 
+        // Resolving all leaf platform variants
         val resolvedVariants = context.settings.platforms.associateWith {
             resolveVariants(moduleMetadata, context.settings, it).withoutDocumentationAndMetadata
         }
@@ -1541,22 +1554,38 @@ class MavenDependencyImpl internal constructor(
             reportVariantMismatchForLibrary(diagnosticsReporter, moduleMetadata, platformsWithoutVariants.keys)
         }
 
-        val allPlatformsVariants = resolvedVariants.values.flatten().associateBy { it.name }
+        val allPsmVariants = kotlinProjectStructureMetadata.projectStructure.variants.associateBy { it.name }
 
-        val allSourceSetNames = kotlinProjectStructureMetadata.projectStructure.sourceSets.map { it.name }
+        // Mapping leaf platforms to visible sourceSets:
+        //  - variants declared in Gradle metadata, but missing in PSM are ignored,
+        //  - variants in PSM declaring empty list of visible "sourceSets" are ignored (those declarations make no sense)
+        val resolvedPlatformSourceSets = resolvedVariants.mapValues {
+            // join together visible source sets from multiple variants of the same platform
+            it.value
+                .mapNotNull { gradleVariant ->
+                    allPsmVariants[gradleVariant.name]
+                        ?: allPsmVariants[gradleVariant.name.removeSuffix(PUBLISHED_SUFFIX)]
+                }.flatMap { it.sourceSet }.toSet()
+        }
 
-        // Selecting source sets related to target platforms (intersection).
-        val sourceSetsIntersection = kotlinProjectStructureMetadata.projectStructure.variants
-            .filter { it.name in (allPlatformsVariants.keys + allPlatformsVariants.keys.map { it.removeSuffix(PUBLISHED_SUFFIX) }) }
-            .map { it.sourceSet.toSet() }
+        val allSourceSets = kotlinProjectStructureMetadata.projectStructure.sourceSets.associateBy { it.name }
+
+        // Selecting source sets visible for all target platforms (intersection).
+        val sourceSetsIntersection = resolvedPlatformSourceSets.values
+            .filter { it.isNotEmpty() }
             .let {
                 if (it.isEmpty()) emptySet() else it.reduce { l1, l2 -> l1.intersect(l2) }
             }
-            .filter { it in allSourceSetNames }.toSet()
+            .filter { it in allSourceSets }.toSet()
 
-        val allMatchingSourceSetNames = sourceSetsIntersection.toMutableSet()
-        resolveCinteropSourceSet(sourceSetsIntersection, kotlinProjectStructureMetadata)?.let {
-            allMatchingSourceSetNames.add(it)
+
+        val allMatchingSourceSetNames = buildList {
+            addAll(sourceSetsIntersection.sortFromMostSpecificSourceSet(allSourceSets))
+            resolveCinteropSourceSet(sourceSetsIntersection, kotlinProjectStructureMetadata)?.let {
+                // The cinterop metadata directory is not a source set and thus has no place in the 'dependsOn' hierarchy,
+                // it is kept at the end of the list.
+                add(it)
+            }
         }
 
         // Transforming it right here, since it doesn't require network access in most cases.
@@ -1609,6 +1638,32 @@ class MavenDependencyImpl internal constructor(
                 }
             // todo (AB) : take kotlinMetadataVariant.dependencyConstraints into account as well? What subset on constraints should be taken into account?
         }
+    }
+
+    /**
+     * Orders the given sourceSet names from the most specific source sets to the most general ones,
+     * so that the root source set (`commonMain` normally) comes last.
+     *
+     * Specificity is defined by the position of a source set in the `dependsOn` hierarchy: the longer the chain of
+     * `dependsOn` edges leading from a source set to a root one, the more specific this source set is.
+     * Source sets that are equally specific are ordered by name so that the result is deterministic.
+     */
+    private fun Collection<String>.sortFromMostSpecificSourceSet(
+        psmSourceSets: Map<String, SourceSet>,
+    ): List<String> {
+        if (size < 2) return toList()
+
+        val depths = mutableMapOf<String, Int>()
+
+        fun depth(sourceSetName: String): Int = depths[sourceSetName] ?: run {
+            // the temporary 0 guards against infinite recursion in case of a cycle in a malformed metadata
+            depths[sourceSetName] = 0
+            // source sets missing in the metadata are treated as root ones
+            (psmSourceSets[sourceSetName]?.dependsOn?.maxOfOrNull { depth(it) + 1 } ?: 0)
+                .also { depths[sourceSetName] = it }
+        }
+
+        return sortedWith(compareByDescending<String> { depth(it) }.thenBy { it })
     }
 
     /**
@@ -1905,7 +1960,12 @@ class MavenDependencyImpl internal constructor(
         diagnosticsReporter: DiagnosticReporter,
     ) = if (hasJarEntry(kmpMetadataFile.getPath()!!, sourceSetName) == true) {
         kmpMetadataFile.getPath()!!
-    } else if (kotlinProjectStructureMetadata == null) {
+    } else if (kotlinProjectStructureMetadata == null
+        // Kotlin Toolchain doesn't support native leaf platform metadata files.
+        // All existing source sets are packed in the all-metadata JAR.
+        // If sourceSet is not found there, then it is empty.
+        || moduleMetadata.createdBy?.kotlinToolchain != null)
+    {
         null
     } else {
         val contextApplePlatforms = allApplePlatforms.intersect(context.settings.platforms)

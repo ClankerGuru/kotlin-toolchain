@@ -11,7 +11,10 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.amper.plugins.ExecutionAvoidance
 import org.jetbrains.amper.plugins.Input
 import org.jetbrains.amper.plugins.TaskAction
-import org.jetbrains.amper.processes.runProcessWithInheritedIO
+import org.jetbrains.amper.processes.ProcessResult
+import org.jetbrains.amper.processes.ProcessInput
+import org.jetbrains.amper.processes.output.ProcessOutputMode
+import org.jetbrains.amper.processes.runProcess
 import java.io.File
 import java.nio.file.Path
 import kotlin.io.path.absolutePathString
@@ -24,7 +27,10 @@ import kotlin.io.path.walk
 import kotlin.io.path.writeText
 
 @TaskAction(ExecutionAvoidance.Disabled) // we can't track all outputs
-fun updateGoldFiles(@Input amperRootDir: Path, versions: Versions) {
+fun updateGoldFiles(
+    @Input(inferTaskDependency = false) amperRootDir: Path,
+    versions: Versions,
+) {
     runBlocking {
         syncVersions(amperRootDir, versions)
         AmperGoldUpdater(amperRootDir).updateGoldFiles()
@@ -87,12 +93,12 @@ private class AmperGoldUpdater(
         }
     }
 
-    private inline fun updateGoldFilesUntilSuccess(sectionName: String, goldFilesRoots: List<Path>, runTests: () -> Int) {
+    private inline fun updateGoldFilesUntilSuccess(sectionName: String, goldFilesRoots: List<Path>, runTests: () -> ProcessResult) {
         println("=== Updating $sectionName gold files ===")
         repeat(maxAttempts) { attemptIndex ->
             val attemptNumber = attemptIndex + 1
             println("Attempt $attemptNumber/$maxAttempts: running tests...")
-            val exitCode = runTests()
+            val exitCode = runTests().exitCode
             if (exitCode == 0) {
                 println("Tests passed for $sectionName.")
                 println()
@@ -126,10 +132,14 @@ private class AmperGoldUpdater(
         return updatedFilesCount
     }
 
-    private suspend fun runAmperCli(amperRootDir: Path, vararg args: String): Int {
+    private suspend fun runAmperCli(amperRootDir: Path, vararg args: String): ProcessResult {
         val isWindows = System.getProperty("os.name").startsWith("Win", ignoreCase = true)
         val amperScript = amperRootDir.resolve(if (isWindows) "kotlin.bat" else "kotlin")
-        return runProcessWithInheritedIO(command = listOf(amperScript.pathString) + args)
+        return runProcess(
+            command = listOf(amperScript.pathString) + args,
+            outputMode = ProcessOutputMode.Inherit,
+            input = ProcessInput.Inherit,
+        )
     }
 
     private fun updateGoldFileFor(tmpResultFile: Path) {

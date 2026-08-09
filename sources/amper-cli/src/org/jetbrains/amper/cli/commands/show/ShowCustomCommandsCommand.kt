@@ -13,11 +13,12 @@ import com.github.ajalt.clikt.parameters.types.enum
 import com.github.ajalt.mordant.markdown.Markdown
 import com.github.ajalt.mordant.rendering.BorderType
 import com.github.ajalt.mordant.table.table
-import org.jetbrains.amper.cli.CliContext
 import org.jetbrains.amper.cli.QualifiedName
 import org.jetbrains.amper.cli.commands.AmperModelAwareCommand
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.filterByPluginId
 import org.jetbrains.amper.cli.options.ModuleFilter
+import org.jetbrains.amper.cli.options.moduleOption
 import org.jetbrains.amper.cli.options.selectModules
 import org.jetbrains.amper.frontend.Model
 
@@ -28,8 +29,7 @@ private enum class CustomCommandsListFormat(val cliName: String) {
 
 internal class ShowCustomCommandsCommand : AmperModelAwareCommand(name = "commands") {
 
-    private val modules by option(
-        "-m", "--module",
+    private val modules by moduleOption(
         help = """
             The module to show the custom commands of (run the `show modules` command to get the modules list).
             This option can be repeated to show custom commands for several modules.
@@ -54,7 +54,7 @@ internal class ShowCustomCommandsCommand : AmperModelAwareCommand(name = "comman
 
     override fun help(context: Context): String = "Print all available custom commands in the project"
 
-    override suspend fun run(cliContext: CliContext, model: Model) {
+    override suspend fun run(cliContext: ProjectCliContext, model: Model) {
         val selectedModules = (modules ?: ModuleFilter.All).selectModules(model.modules)
 
         val allCommands = selectedModules.flatMap { it.customCommandsFromPlugins }
@@ -101,8 +101,8 @@ internal class ShowCustomCommandsCommand : AmperModelAwareCommand(name = "comman
     }
 
     private fun printPlain(commands: List<QualifiedName>) {
-        for ((simpleName, pluginId) in commands) {
-            terminal.println(Markdown("`$pluginId`:`$simpleName`"))
+        commands.forEach {
+            terminal.println(it.qualifiedName)
         }
     }
 }

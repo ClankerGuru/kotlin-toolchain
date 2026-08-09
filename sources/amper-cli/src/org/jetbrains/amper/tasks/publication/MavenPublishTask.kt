@@ -4,21 +4,31 @@
 
 package org.jetbrains.amper.tasks.publication
 
+import com.github.ajalt.mordant.terminal.Terminal
 import org.codehaus.plexus.PlexusContainer
 import org.eclipse.aether.artifact.Artifact
 import org.eclipse.aether.artifact.DefaultArtifact
 import org.eclipse.aether.repository.RemoteRepository
 import org.eclipse.aether.util.repository.AuthenticationBuilder
+import org.jetbrains.amper.cli.logging.infoNoConsole
+import org.jetbrains.amper.cli.terminal.printSuccessfulPublicationToMavenLocal
+import org.jetbrains.amper.cli.terminal.printSuccessfulPublicationToRemoteMaven
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.dependency.resolution.MavenLocalRepository
 import org.jetbrains.amper.engine.PublishTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
-import org.jetbrains.amper.frontend.RepositoriesModulePart
+import org.jetbrains.amper.frontend.PublicationRepository
+import org.jetbrains.amper.frontend.aomBuilder.readCredentials
+import org.jetbrains.amper.frontend.isMavenLocal
+import org.jetbrains.amper.frontend.publishingSettings
+import org.jetbrains.amper.frontend.schema.Checksum
+import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.maven.publish.createPlexusContainer
 import org.jetbrains.amper.maven.publish.deployToRemoteRepo
 import org.jetbrains.amper.maven.publish.installToMavenLocal
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.tasks.MavenPublishable
 import org.jetbrains.amper.tasks.PrepareMavenPublishablesTask
 import org.jetbrains.amper.tasks.TaskResult
@@ -26,7 +36,9 @@ import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.telemetry.useWithoutCoroutines
 import org.slf4j.LoggerFactory
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.io.path.pathString
 
 private val mavenLocalRepository by lazy {
     spanBuilder("Initialize maven local repository").useWithoutCoroutines {
@@ -47,25 +59,24 @@ private val artifactComparator = compareBy<Artifact>(
 class MavenPublishTask(
     override val taskName: TaskName,
     override val module: AmperModule,
-    val targetRepository: RepositoriesModulePart.Repository,
+    val targetRepository: PublicationRepository,
+    private val incrementalCache: IncrementalCache,
+    private val terminal: Terminal,
 ) : PublishTask {
 
     override val targetRepositoryId: String
         get() = targetRepository.id
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
-
-        if (!targetRepository.publish) {
-            userReadableError(
-                "Cannot publish to repository '${targetRepository.id}' because it's not marked as publishable. " +
-                        "Please check your configuration and make sure that `publish: true` is set for this repository."
-            )
-        }
-
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val localRepositoryPath = mavenLocalRepository.repository
         val artifacts = dependenciesResult.filterIsInstance<PrepareMavenPublishablesTask.Result>()
-            .flatMap { it.mavenArtifacts() }
-            // We sort for reproducibility, because the artifact order matters for the Eclipse Aether library
+            .flatMap { it.publishables }
+            // todo (AB) : [AMPER-719] Check if we could disable checksums generation in Eclise Aether library
+            //  and reuse what is already calculated by PrepareMavenPublishablesTask.
+            .filterNot { it.isChecksum } // the Eclise Aether library generates checksums on its own
+            .map { it.toMavenArtifact() }
+            // We sort for reproducibility because the artifact order matters for the Eclipse Aether library
             // (it determines the order in maven-metadata.xml, at least when using SNAPSHOTs)
             .sortedWith(artifactComparator)
 
@@ -79,29 +90,63 @@ class MavenPublishTask(
          * > option has been removed. Details can be found in MINSTALL-143.
          */
         spanBuilder("Maven publish").use {
-            if (targetRepository.isMavenLocal) {
-                logger.info("Installing artifacts of module '${module.userReadableName}' to local maven repository at $localRepositoryPath")
-
-                try {
-                    getPlexusContainer(executionContext).installToMavenLocal(localRepositoryPath, artifacts)
-                } catch (e: Exception) {
-                    userReadableError("Couldn't install artifacts of module '${module.userReadableName}' to maven local: $e", e)
-                }
-            } else {
-                val remoteRepository = targetRepository.toMavenRemoteRepository()
-
-                logger.info("Publishing artifacts of module '${module.userReadableName}' to " +
-                        "remote maven repository at ${remoteRepository.url} (id: '${remoteRepository.id}')")
-
-                try {
-                    getPlexusContainer(executionContext).deployToRemoteRepo(remoteRepository, localRepositoryPath, artifacts)
-                } catch (e: Exception) {
-                    userReadableError("Couldn't publish artifacts of module '${module.userReadableName}' to repository '${remoteRepository.id}': $e", e)
+            context(getPlexusContainer(executionContext)) {
+                if (targetRepository.isMavenLocal) {
+                    installToMavenLocal(artifacts, localRepositoryPath)
+                } else {
+                    publishToRemoteRepo(artifacts, localRepositoryPath, module.publishingSettings.checksums)
                 }
             }
         }
 
         return Result()
+    }
+
+    context(plexusContainer: PlexusContainer)
+    private suspend fun installToMavenLocal(
+        artifacts: List<Artifact>,
+        localRepositoryPath: Path,
+    ) {
+        try {
+            incrementalCache.execute(
+                key = taskName.id.value,
+                inputValues = mapOf(
+                    "localM2Path" to localRepositoryPath.pathString,
+                    "artifacts" to artifacts.joinToString(",") { it.toString() },
+                ),
+                inputFiles = artifacts.map { it.file.toPath() },
+            ) {
+                logger.infoNoConsole("Installing artifacts of module '${module.userReadableName}' to local maven repository at $localRepositoryPath")
+                val installedPaths = plexusContainer.installToMavenLocal(localRepositoryPath, artifacts)
+                terminal.printSuccessfulPublicationToMavenLocal(module)
+                IncrementalCache.ExecutionResult(outputFiles = installedPaths)
+            }
+        } catch (e: Exception) {
+            userReadableError("Couldn't install artifacts of module '${module.userReadableName}' to maven local: $e", e)
+        }
+    }
+
+    context(plexusContainer: PlexusContainer, _: ProblemReporter)
+    private fun publishToRemoteRepo(
+        artifacts: List<Artifact>,
+        localRepositoryPath: Path,
+        checksums: List<Checksum>,
+    ) {
+        val remoteRepository = targetRepository.toMavenRemoteRepository()
+
+        logger.infoNoConsole(
+            "Publishing artifacts of module '${module.userReadableName}' to " +
+                    "remote maven repository at ${remoteRepository.url} (id: '${remoteRepository.id}')"
+        )
+        try {
+            plexusContainer.deployToRemoteRepo(remoteRepository, localRepositoryPath, artifacts, checksums)
+            terminal.printSuccessfulPublicationToRemoteMaven(module, targetRepository)
+        } catch (e: Exception) {
+            userReadableError(
+                "Couldn't publish artifacts of module '${module.userReadableName}' to repository '${remoteRepository.id}': $e",
+                e
+            )
+        }
     }
 
     private fun PrepareMavenPublishablesTask.Result.mavenArtifacts(): List<Artifact> =
@@ -115,12 +160,17 @@ class MavenPublishTask(
         coordinates.version,
     ).setFile(path.toFile())
 
-    private fun RepositoriesModulePart.Repository.toMavenRemoteRepository(): RemoteRepository {
+    context(_: ProblemReporter)
+    private fun PublicationRepository.toMavenRemoteRepository(): RemoteRepository {
         val builder = RemoteRepository.Builder(id, "default", url)
-        if (userName != null && password != null) {
+        val credentials = credentialsSource?.let {
+            it.readCredentials() ?: userReadableError("Unable to get credentials for publishing, see errors above")
+        }
+
+        if (credentials != null) {
             val authBuilder = AuthenticationBuilder()
-            authBuilder.addUsername(userName)
-            authBuilder.addPassword(password)
+            authBuilder.addUsername(credentials.userName)
+            authBuilder.addPassword(credentials.password)
             builder.setAuthentication(authBuilder.build())
         }
         return builder.build()

@@ -6,15 +6,11 @@ package org.jetbrains.amper.tasks.jvm
 
 import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
-import org.jetbrains.amper.cli.CliProblemReporter
-import org.jetbrains.amper.cli.lazyload.ExtraClasspath
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.singleLeafFragment
-import org.jetbrains.amper.composehotreload.recompiler.ENV_AMPER_BUILD_ROOT
-import org.jetbrains.amper.composehotreload.recompiler.ENV_AMPER_BUILD_TASK
-import org.jetbrains.amper.composehotreload.recompiler.ENV_AMPER_SERVER_PORT
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
@@ -26,14 +22,16 @@ import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jdk.provisioning.JdkProvisioningCriteria
 import org.jetbrains.amper.jdk.provisioning.orElse
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.run.ToolingArtifactsDownloader
+import org.jetbrains.amper.tasks.ComposeHotReloadSettings
 import org.jetbrains.amper.tasks.JvmMainRunSettings
 import org.jetbrains.amper.tasks.TaskResult
-import org.jetbrains.amper.tasks.getTaskName
 import org.jetbrains.amper.util.BuildType
 import java.io.File
-import java.net.ServerSocket
 import java.nio.file.Path
+import kotlin.io.path.absolutePathString
+import kotlin.io.path.div
 import kotlin.io.path.name
 import kotlin.io.path.pathString
 
@@ -48,6 +46,8 @@ class JvmHotRunTask(
     incrementalCache: IncrementalCache,
     jdkProvider: JdkProvider,
     processRunner: ProcessRunner,
+    private val buildOutputRoot: AmperBuildOutputRoot,
+    private val hotReloadSettings: ComposeHotReloadSettings,
     private val toolingArtifactsDownloader: ToolingArtifactsDownloader = ToolingArtifactsDownloader(
         userCacheRoot,
         incrementalCache
@@ -67,8 +67,6 @@ class JvmHotRunTask(
     override val buildType: BuildType
         get() = BuildType.Debug
 
-    private val portAvailable: Int get() = ServerSocket(0).use { it.localPort }
-
     private val composeSettingsJvm by lazy {
         // Compose settings are platform-agnostic
         module.fragments
@@ -79,6 +77,7 @@ class JvmHotRunTask(
             .compose
     }
 
+    context(_: ProblemReporter)
     override suspend fun getJvmArgs(dependenciesResult: List<TaskResult>): List<String> {
         val agentClasspath = toolingArtifactsDownloader.downloadHotReloadAgent(
             hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
@@ -86,29 +85,30 @@ class JvmHotRunTask(
         val agent = agentClasspath.singleOrNull { it.name.startsWith("hot-reload-agent") }
                 ?: error("Can't find hot-reload-agent in agent classpath:\n${agentClasspath.joinToString("\n")}")
 
-        val recompilerExtensionClasspath = ExtraClasspath.RECOMPILER_EXTENSION.findJarsInDistribution()
-
         val devToolsClasspath = toolingArtifactsDownloader.downloadDevTools(
             hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
             composeVersion = composeSettingsJvm.version,
-        ) + recompilerExtensionClasspath
+        )
 
-        val amperJvmArgs = buildList {
-            add("-ea")
-//            add("-agentlib:jdwp=transport=dt_socket,server=n,address=localhost:5007,suspend=y")
-            add("-XX:+AllowEnhancedClassRedefinition")
-            add("-javaagent:${agent.pathString}")
-            add("-Dcompose.reload.devToolsClasspath=${devToolsClasspath.joinToString(File.pathSeparator)}")
-            add("-Dcompose.reload.devToolsEnabled=true")
-            add("-Dcompose.reload.devToolsTransparencyEnabled=true")
-            add("-Dcompose.reload.dirtyResolveDepthLimit=5")
-            add("-Dcompose.reload.virtualMethodResolveEnabled=true")
-            add("-Damper.build.task=${HotReloadTaskType.Reload.getTaskName(module, platform, isTest = false).id.value}")
-        }
+        val orchestrationPort = hotReloadSettings.orchestrationPort.await()
+
+        val amperJvmArgs = [
+            "-ea",
+            "-XX:+AllowEnhancedClassRedefinition",
+            "-javaagent:${agent.pathString}",
+            "-Dcompose.reload.devToolsClasspath=${devToolsClasspath.joinToString(File.pathSeparator)}",
+            "-Dcompose.reload.devToolsEnabled=true",
+            "-Dcompose.reload.devToolsTransparencyEnabled=true",
+            "-Dcompose.reload.dirtyResolveDepthLimit=5",
+            "-Dcompose.reload.virtualMethodResolveEnabled=true",
+            "-Dcompose.reload.orchestration.port=$orchestrationPort",
+            "-Dcompose.reload.pidFile=${pidFilePath(buildOutputRoot).absolutePathString()}",
+        ]
 
         return amperJvmArgs + runSettings.userJvmArgs
     }
 
+    context(_: ProblemReporter)
     override suspend fun getClasspath(dependenciesResult: List<TaskResult>): List<Path> {
         val classpath = super.getClasspath(dependenciesResult)
         val agentClasspath = toolingArtifactsDownloader.downloadHotReloadAgent(
@@ -129,8 +129,9 @@ class JvmHotRunTask(
         }
     }
 
-    override suspend fun getJdk(): Jdk = context(CliProblemReporter) {
-        jdkProvider.getJdk(
+    context(_: ProblemReporter)
+    override suspend fun getJdk(): Jdk {
+        return jdkProvider.getJdk(
             criteria = JdkProvisioningCriteria(
                 majorVersion = module.jdkSettings.version, // we want a JBR in the same version as the user's JDK
                 distributions = listOf(JvmDistribution.JetBrainsRuntime), // the JBR is necessary to run Compose Hot Reload
@@ -142,9 +143,9 @@ class JvmHotRunTask(
         }
     }
 
-    override fun getEnvironment(dependenciesResult: List<TaskResult>): Map<String, String> = mapOf(
-        ENV_AMPER_SERVER_PORT to portAvailable.toString(),
-        ENV_AMPER_BUILD_TASK to HotReloadTaskType.Reload.getTaskName(module, platform, isTest = false).id.value,
-        ENV_AMPER_BUILD_ROOT to projectRoot.path.pathString,
-    )
+    companion object {
+        fun pidFilePath(buildOutputRoot: AmperBuildOutputRoot): Path {
+            return buildOutputRoot.path / "hot-reload-app.pid"
+        }
+    }
 }

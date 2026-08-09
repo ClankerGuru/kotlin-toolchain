@@ -5,7 +5,7 @@
 package org.jetbrains.amper.tasks.plugins.meta
 
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
 import org.jetbrains.amper.engine.Task
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -38,9 +38,9 @@ class PreProcessAmperPluginsTask(
         require(unregisteredPluginModules.all { it.type == ProductType.JVM_AMPER_PLUGIN })
     }
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
         val plugins = unregisteredPluginModules.associate { module ->
             val pluginInfo = checkNotNull(module.commonModuleNode.pluginInfo) {

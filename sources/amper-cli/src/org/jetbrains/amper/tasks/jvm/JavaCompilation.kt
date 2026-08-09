@@ -4,7 +4,9 @@
 
 package org.jetbrains.amper.tasks.jvm
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
 import org.jetbrains.amper.ProcessRunner
 import org.jetbrains.amper.cli.lazyload.ExtraClasspath
 import org.jetbrains.amper.frontend.AmperModule
@@ -13,7 +15,8 @@ import org.jetbrains.amper.jic.JicCompilationRequest
 import org.jetbrains.amper.jps.JicOutputAutoFlushWorkaround.deserializeJpsCompilerOutput
 import org.jetbrains.amper.processes.ArgsMode
 import org.jetbrains.amper.processes.ProcessInput
-import org.jetbrains.amper.processes.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
 import org.slf4j.Logger
 import java.lang.management.ManagementFactory
@@ -65,16 +68,20 @@ internal suspend fun compileJavaWithJic(
         argsMode = ArgsMode.CommandLine,
         jvmArgs = jvmArgs,
         classpath = ExtraClasspath.AMPER_JIC_RUNNER.findJarsInDistribution(),
-        outputListener = object: ProcessOutputListener {
+        outputMode = ProcessOutputMode.listen(object: ProcessOutputListener {
             override fun onStdoutLine(line: String, pid: Long) {
                 logger.info(deserializeJpsCompilerOutput(line))
             }
 
             override fun onStderrLine(line: String, pid: Long) {
                 logger.error(deserializeJpsCompilerOutput(line))
-            }},
+            }
+        }),
         // Input request is passed via STDIN
-        input = ProcessInput.Text(Json.encodeToString(request))
+        input = ProcessInput.Stream { stdin ->
+            @OptIn(ExperimentalSerializationApi::class)
+            Json.encodeToStream(request, stdin)
+        },
     )
     return result.exitCode == 0
 }

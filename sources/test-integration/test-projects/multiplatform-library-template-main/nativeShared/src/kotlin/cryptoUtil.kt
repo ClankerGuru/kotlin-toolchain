@@ -1,4 +1,4 @@
-package io.github.kotlin.ctypto
+package org.jetbrains.kotlintoolchain.kmp.sample.ctypto
 
 import org.kotlincrypto.random.RandomnessProcurementException
 

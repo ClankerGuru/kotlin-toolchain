@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.amper.cli.UserReadableError
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.frontend.TaskId
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.stdlib.graphs.depthFirstNodeSequence
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.telemetry.spanBuilder
@@ -28,6 +29,7 @@ import java.util.concurrent.ConcurrentMap
 class TaskExecutor(
     private val graph: TaskGraph,
     private val mode: Mode,
+    private val problemReporter: ProblemReporter,
     private val listenerProvider: TaskGraphExecutionListener.Provider = { TaskGraphExecutionListener.Noop },
 ) {
     class ExecutionPlan(
@@ -57,10 +59,10 @@ class TaskExecutor(
             .use {
                 val executionPlan = buildExecutionPlan(tasksToRun)
                 val listener = listenerProvider.createListener(executionPlan)
-                val executionContext = DefaultTaskGraphExecutionContext()
+                val executionContext = DefaultTaskGraphExecutionContext(problemReporter)
                 try {
                     val results = ConcurrentHashMap<TaskId, Deferred<ExecutionResult>>()
-                    context(listener, executionContext) {
+                    val _ = context(listener, executionContext) {
                         runTasks(tasksToRun, currentPath = emptyList(), results)
                     }
 
@@ -168,7 +170,7 @@ class TaskExecutor(
         }
     }
 
-    context(progressListener: TaskGraphExecutionListener, executionContext: TaskGraphExecutionContext)
+    context(progressListener: TaskGraphExecutionListener, _: TaskGraphExecutionContext)
     private suspend fun runSingleTask(
         taskId: TaskId,
         dependencyResults: List<TaskResult>,
@@ -178,7 +180,7 @@ class TaskExecutor(
         try {
             val mdcWithTaskName = MDCContext(MDC.getCopyOfContextMap() + ("amper-task-name" to taskId.value))
             withContext(tasksDispatcher + mdcWithTaskName + CoroutineName("task:${taskId.value}")) {
-                task.run(dependencyResults, executionContext)
+                task.run(dependencyResults)
             }
         } finally {
             // TODO: completion status can be tracked here as well

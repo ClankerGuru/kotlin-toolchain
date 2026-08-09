@@ -5,7 +5,7 @@
 package org.jetbrains.amper.dependency.resolution.attributes
 
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Variant
+import org.jetbrains.gradle.module.metadata.format.Variant
 
 sealed class KotlinWasmTarget(override val value: String) : AttributeValue {
     companion object : Attribute<KotlinWasmTarget> {
@@ -14,6 +14,10 @@ sealed class KotlinWasmTarget(override val value: String) : AttributeValue {
         override fun fromString(value: String): KotlinWasmTarget {
             return ResolutionPlatform.entries.firstOrNull { it.wasmTarget == value }
                 ?.let(::Known) ?: Unknown(value)
+        }
+
+        fun fromPlatform(platform: ResolutionPlatform): KotlinWasmTarget? {
+            return platform.wasmTarget?.let{ Known(platform) }
         }
     }
 

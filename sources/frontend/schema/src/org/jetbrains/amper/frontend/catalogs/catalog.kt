@@ -20,13 +20,14 @@ import org.jetbrains.amper.frontend.reportBundleError
 import org.jetbrains.amper.frontend.schema.DefaultVersions
 import org.jetbrains.amper.frontend.schema.Settings
 import org.jetbrains.amper.frontend.types.generated.*
-import org.jetbrains.amper.problems.reporting.NonIdealDiagnostic
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.system.info.SystemInfo
 
 context(problemReporter: ProblemReporter)
 internal fun Settings.builtInCatalog(): VersionCatalog = BuiltInCatalog(
     kotlinVersion = kotlin.versionDelegate.asTraceableVersion(DefaultVersions.kotlin),
+    dataframeVersion = kotlin.dataframe.versionDelegate.asTraceableVersion(DefaultVersions.dataframe)
+        .takeIf { kotlin.dataframe.enabled },
     serializationVersion = kotlin.serialization.versionDelegate.asTraceableVersion(DefaultVersions.kotlinxSerialization)
         .takeIf { kotlin.serialization.enabled },
     rpcVersion = kotlin.rpc.versionDelegate.asTraceableVersion(DefaultVersions.kotlinxRpc)
@@ -42,11 +43,10 @@ internal fun Settings.builtInCatalog(): VersionCatalog = BuiltInCatalog(
 )
 
 context(problemReporter: ProblemReporter)
-@OptIn(NonIdealDiagnostic::class)
 private fun SchemaValueDelegate<String>.asTraceableVersion(fallbackVersion: String): TraceableVersion {
     // we validate the version only for emptiness because maven artifacts allow any string as a version
     //  that's why we cannot provide a precise validation for non-empty strings
-    return if (!value.isEmpty()) {
+    return if (value.isNotEmpty()) {
         TraceableVersion(value, trace)
     } else {
         problemReporter.reportBundleError(
@@ -65,6 +65,7 @@ private fun SchemaValueDelegate<String>.asTraceableVersion(fallbackVersion: Stri
 
 private class BuiltInCatalog(
     kotlinVersion: TraceableVersion,
+    dataframeVersion: TraceableVersion?,
     serializationVersion: TraceableVersion?,
     rpcVersion: TraceableVersion?,
     composeVersion: TraceableVersion?,
@@ -80,6 +81,17 @@ private class BuiltInCatalog(
         put("kotlin.test.junit", library("org.jetbrains.kotlin:kotlin-test-junit", kotlinVersion))
         put("kotlin.test.junit5", library("org.jetbrains.kotlin:kotlin-test-junit5", kotlinVersion))
         put("kotlin.reflect", library("org.jetbrains.kotlin:kotlin-reflect", kotlinVersion))
+
+        if (dataframeVersion != null) {
+            put("kotlin.dataframe.json", library("org.jetbrains.kotlinx:dataframe-json", dataframeVersion))
+            put("kotlin.dataframe.csv", library("org.jetbrains.kotlinx:dataframe-csv", dataframeVersion))
+            put("kotlin.dataframe.excel", library("org.jetbrains.kotlinx:dataframe-excel", dataframeVersion))
+            put("kotlin.dataframe.jdbc", library("org.jetbrains.kotlinx:dataframe-jdbc", dataframeVersion))
+            put("kotlin.dataframe.arrow", library("org.jetbrains.kotlinx:dataframe-arrow", dataframeVersion))
+            put("kotlin.dataframe.geo", library("org.jetbrains.kotlinx:dataframe-geo", dataframeVersion))
+            put("kotlin.dataframe.openapi", library("org.jetbrains.kotlinx:dataframe-openapi", dataframeVersion))
+            put("kotlin.dataframe.openapi-generator", library("org.jetbrains.kotlinx:dataframe-openapi-generator", dataframeVersion))
+        }
 
         if (serializationVersion != null) {
             put("kotlin.serialization.core", library("org.jetbrains.kotlinx:kotlinx-serialization-core", serializationVersion))
@@ -228,6 +240,7 @@ private class BuiltInCatalog(
             put("ktor.client.cio", library("io.ktor:ktor-client-cio", ktorVersion))
             put("ktor.client.contentNegotiation", library("io.ktor:ktor-client-content-negotiation", ktorVersion))
             put("ktor.client.core", library("io.ktor:ktor-client-core", ktorVersion))
+            put("ktor.client.darwin", library("io.ktor:ktor-client-darwin", ktorVersion))
             put("ktor.client.encoding", library("io.ktor:ktor-client-encoding", ktorVersion))
             put("ktor.client.features", library("io.ktor:ktor-client-features", ktorVersion))
             put("ktor.client.gson", library("io.ktor:ktor-client-gson", ktorVersion))
@@ -396,9 +409,11 @@ private fun composeMaterial3VersionForCMPVersion(composeVersion: TraceableVersio
         "1.10.1" -> "1.10.0-alpha05" // https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.10.1
         "1.10.2" -> "1.10.0-alpha05" // https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.10.2
         "1.10.3" -> "1.10.0-alpha05" // https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.10.3
+        "1.11.0" -> "1.11.0-alpha07" // https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.11.0
+        "1.11.1" -> "1.11.0-alpha07" // https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.11.1
         else -> null // not known yet, or regular alphas/betas/rcs
     }
-    val latestMaterial3Version = "1.10.0-alpha05"
+    val latestMaterial3Version = "1.11.0-alpha07"
     if (material3Version != null) {
         return TraceableVersion(
             value = material3Version,

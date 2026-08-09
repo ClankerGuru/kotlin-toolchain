@@ -14,6 +14,8 @@ dependencies:
   - //sources/amper-problem-reporting: exported
   - //sources/amper-project-templates: exported
   - //sources/amper-telemetry: exported
+  - //sources/amper-wrapper: exported
+  - //sources/android-integration/amper-android-sdk-detector: exported
   - //sources/core-intellij: exported
   - //sources/core: exported
   - //sources/dependency-resolution: exported
@@ -21,6 +23,8 @@ dependencies:
   - //sources/frontend-api: exported
   - //sources/frontend/dr: exported
   - //sources/frontend/schema: exported
+  - //sources/libraries/gradle-module-metadata: exported
+  - //sources/libraries/kotlin-project-structure-metadata: exported
   - //sources/libraries/maven-central-configuration: exported
   - //sources/libraries/maven-plugin-xml-parser: exported
   - //sources/libraries/system-info: exported

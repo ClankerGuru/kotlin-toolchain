@@ -1,0 +1,13 @@
+settings:
+  publishing:
+    group: org.jetbrains.kotlintoolchain.kmp.sample
+    version: 1.0.0
+    publishSources: true
+    enabled: true
+  kotlin:
+    version: 2.2.20
+
+repositories:
+  - id: mavenLocal
+    url: mavenLocal
+    publish: true

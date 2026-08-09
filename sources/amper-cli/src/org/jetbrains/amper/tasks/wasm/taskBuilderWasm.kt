@@ -6,8 +6,8 @@ package org.jetbrains.amper.tasks.wasm
 
 import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
-import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.engine.TaskName
@@ -17,11 +17,11 @@ import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.tasks.CommonTaskType
+import org.jetbrains.amper.tasks.LinkTaskType
 import org.jetbrains.amper.tasks.ProjectTasksBuilder
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.getTaskOutputPath
 import org.jetbrains.amper.tasks.TaskOutputRoot
 import org.jetbrains.amper.tasks.getTaskName
-import org.jetbrains.amper.tasks.native.NativeTaskType
 import org.jetbrains.amper.tasks.web.WebCompileKlibTask
 import org.jetbrains.amper.tasks.web.WebLinkTask
 import org.jetbrains.amper.util.BuildType
@@ -46,16 +46,16 @@ internal fun ProjectTasksBuilder.setupWasmTasks(
         platform: Platform,
         userCacheRoot: AmperUserCacheRoot,
         jdkProvider: JdkProvider,
-        taskOutputRoot: TaskOutputRoot,
+        buildOutputRoot: AmperBuildOutputRoot,
         incrementalCache: IncrementalCache,
         taskName: TaskName,
         tempRoot: AmperProjectTempRoot,
         isTest: Boolean,
         compileKLibTaskId: TaskId,
         processRunner: ProcessRunner,
+        buildType: BuildType,
     ) -> WebLinkTask,
 ) {
-
     allModules()
         .alsoPlatforms(platform)
         .alsoTests()
@@ -83,22 +83,31 @@ internal fun ProjectTasksBuilder.setupWasmTasks(
                     }
                 },
             )
+        }
 
+    allModules()
+        .alsoPlatforms(platform)
+        .alsoTests()
+        .alsoBuildTypes()
+        .withEach {
             if (needsLinkedExecutable(module, isTest)) {
-                val linkAppTaskName = NativeTaskType.Link.getTaskName(module, platform, isTest)
+                val compileKLibTaskName = CommonTaskType.Compile.getTaskName(module, platform, isTest)
+
+                val linkAppTaskName = LinkTaskType.getTaskName(module, platform, isTest, buildType)
                 tasks.registerTask(
                     task = createLinkTask(
                         module,
                         platform,
                         context.userCacheRoot,
                         context.jdkProvider,
-                        context.getTaskOutputPath(linkAppTaskName),
+                        context.buildOutputRoot,
                         context.incrementalCache,
                         linkAppTaskName,
                         context.projectTempRoot,
                         isTest,
                         compileKLibTaskName.id,
                         context.processRunner,
+                        buildType,
                     ),
                     dependsOn = buildList {
                         add(compileKLibTaskName)
@@ -114,6 +123,7 @@ internal fun ProjectTasksBuilder.setupWasmTasks(
     allModules()
         .alsoPlatforms(platform)
         .alsoTests()
+        .alsoBuildTypes()
         .selectModuleDependencies(ResolutionScope.RUNTIME).withEach {
             tasks.registerDependency(
                 CommonTaskType.Compile.getTaskName(module, platform, isTest),
@@ -122,12 +132,12 @@ internal fun ProjectTasksBuilder.setupWasmTasks(
 
             if (needsLinkedExecutable(module, isTest)) {
                 tasks.registerDependency(
-                    NativeTaskType.Link.getTaskName(module, platform, isTest),
+                    LinkTaskType.getTaskName(module, platform, isTest, buildType),
                     CommonTaskType.Compile.getTaskName(dependsOn, platform, false)
                 )
             }
         }
 }
 
-private fun needsLinkedExecutable(module: AmperModule, isTest: Boolean) =
+internal fun needsLinkedExecutable(module: AmperModule, isTest: Boolean) =
     module.type.isApplication() || isTest

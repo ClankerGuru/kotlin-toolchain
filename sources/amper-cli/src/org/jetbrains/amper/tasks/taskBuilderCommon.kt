@@ -10,17 +10,21 @@ import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.LocalModuleDependency
 import org.jetbrains.amper.frontend.ModuleTasksPart
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.frontend.RepositoriesModulePart
+import org.jetbrains.amper.frontend.PublicationRepository
 import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.frontend.dr.resolver.AmperResolutionSettings
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies
 import org.jetbrains.amper.frontend.isPublishingEnabled
-import org.jetbrains.amper.frontend.mavenPublishRepositories
 import org.jetbrains.amper.frontend.publishingSettings
 import org.jetbrains.amper.frontend.shouldPublishSourcesJars
+import org.jetbrains.amper.maven.publish.isMultiplatformPublication
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.getTaskOutputPath
+import org.jetbrains.amper.tasks.android.AndroidTaskType
+import org.jetbrains.amper.tasks.metadata.AssembleAllMetadataTask
+import org.jetbrains.amper.tasks.metadata.allMetadataFragments
 import org.jetbrains.amper.tasks.native.CommonizeNativeDistributionTask
 import org.jetbrains.amper.tasks.native.NativeTaskType
+import org.jetbrains.amper.tasks.native.canHaveCinterop
 import org.jetbrains.amper.tasks.publication.MavenCentralPublishTask
 import org.jetbrains.amper.tasks.publication.MavenPublishTask
 import org.jetbrains.amper.tasks.publication.PrepareMavenCentralBundleTask
@@ -53,7 +57,6 @@ internal enum class CommonFragmentTaskType(
     override val operationMoniker: String,
 ) : TaskNameFactory.Fragment {
     CompileMetadata("compileMetadata", "compiling Kotlin metadata"),
-    CommonizeCinterop("commonizeCinterop", "commonizing cinterop definitions"),
 }
 
 fun ProjectTasksBuilder.setupCommonTasks() {
@@ -79,9 +82,9 @@ fun ProjectTasksBuilder.setupCommonTasks() {
         }
 
     allFragments()
-        // Metadata compilation is done for multi-platform main fragments.
-        // todo (AB) : [AMPER-721] "android+jvm", "webMain" should be also skipped.
-        .filter { it.platforms.size > 1 && !it.isTest }
+        // Metadata compilation is done for multi-platform main fragments (with some exceptions).
+        // Metadata compilation is skipped for { jvm + android } and { wasmjs + wasmwasi } modules.
+        .allMetadataFragments()
         .forEach {
             val taskName = CommonFragmentTaskType.CompileMetadata.getTaskName(it)
             tasks.registerTask(
@@ -102,12 +105,45 @@ fun ProjectTasksBuilder.setupCommonTasks() {
                         // todo (AB) : [AMPER-721] Check that native-only and mixed metadata-compilation
                         //  works with this compile dependencies classpath. Perhaps, all true native compile dependencies
                         //  should be used instead (including all transitive dependencies).
-                        it.getSymbolsVisibilityFragmentsDependencies(moduleDependenciesMap[it.module]!!,
-                            it.isTest, it.platforms)
+                        it.getSymbolsVisibilityFragmentsDependencies(moduleDependenciesMap[it.module]!!)
                     }
                     addAll(allFragmentDependencies.map{ CommonFragmentTaskType.CompileMetadata.getTaskName(it) })
-
+                    ([it] + allFragmentDependencies)
+                        .map { it.module }.distinct().forEach {
+                            if (it.canHaveCinterop()) {
+                                add(ModuleTaskTypes.CommonizeCinterop.getTaskName(it))
+                            }
+                        }
                     add(CommonizeNativeDistributionTask.TASK_NAME)
+                }
+            )
+        }
+
+    allModules()
+        // Any KMP module containing common main fragment is subject of the KMP publication
+        .filter { !it.isTest && it.module.isMultiplatformPublication() }
+        .withEach {
+            val taskName = ModuleTaskTypes.AssembleAllMetadata.getTaskName(module)
+            tasks.registerTask(
+                AssembleAllMetadataTask(
+                    taskName = taskName,
+                    module = module,
+                    moduleDependencies = moduleDependenciesMap[module]!!,
+                    userCacheRoot = context.userCacheRoot,
+                    tempRoot = context.projectTempRoot,
+                    taskOutputRoot = context.getTaskOutputPath(taskName),
+                    incrementalCache = context.incrementalCache,
+                ),
+                dependsOn = buildList {
+                    addAll(
+                        module.fragments
+                            .asSequence()
+                            .allMetadataFragments()
+                            .map { CommonFragmentTaskType.CompileMetadata.getTaskName(it) }
+                    )
+                    if (module.canHaveCinterop()) {
+                        add(ModuleTaskTypes.CommonizeCinterop.getTaskName(module))
+                    }
                 }
             )
         }
@@ -158,6 +194,9 @@ fun ProjectTasksBuilder.setupCommonTasks() {
                             // we need dependencies to get publication coordinate overrides (e.g. -jvm variant)
                             add(CommonTaskType.Dependencies.getTaskName(module, platform, isTest = false))
                         }
+                        if (module.isMultiplatformPublication()) {
+                            add(ModuleTaskTypes.AssembleAllMetadata.getTaskName(module))
+                        }
                     },
                 )
 
@@ -189,6 +228,8 @@ fun ProjectTasksBuilder.setupCommonTasks() {
                             taskName = publishTaskName,
                             module = module,
                             targetRepository = repository,
+                            incrementalCache = context.incrementalCache,
+                            terminal = context.terminal,
                         ),
                         dependsOn = listOf(prepareMavenPublishablesTaskName),
                     )
@@ -215,7 +256,7 @@ fun ProjectTasksBuilder.setupCommonTasks() {
 private fun ModuleSequenceCtx.tasksWithPlatformSpecificPublishablesFor(platform: Platform): List<TaskName> = buildList {
     when (platform) {
         Platform.JVM -> add(CommonTaskType.Jar.getTaskName(module, platform, isTest = false))
-        Platform.ANDROID -> add(CommonTaskType.Jar.getTaskName(module, platform, isTest = false, BuildType.Release))
+        Platform.ANDROID -> add(AndroidTaskType.Aar.getTaskName(module, platform, isTest = false, BuildType.Release))
         Platform.JS,
         Platform.WASM_JS,
         Platform.WASM_WASI,
@@ -238,8 +279,10 @@ private fun ModuleSequenceCtx.tasksWithPlatformSpecificPublishablesFor(platform:
         Platform.ANDROID_NATIVE_ARM32,
         Platform.ANDROID_NATIVE_ARM64,
         Platform.ANDROID_NATIVE_X64,
-        Platform.ANDROID_NATIVE_X86,
-            -> add(NativeTaskType.CompileKLib.getTaskName(module, platform, isTest = false, BuildType.Release))
+        Platform.ANDROID_NATIVE_X86 -> {
+            add(NativeTaskType.CompileKLib.getTaskName(module, platform, isTest = false, BuildType.Release))
+            add(NativeTaskType.Cinterop.getTaskName(module, platform))
+        }
         Platform.COMMON,
         Platform.WEB,
         Platform.NATIVE,
@@ -255,10 +298,10 @@ private fun ModuleSequenceCtx.tasksWithPlatformSpecificPublishablesFor(platform:
     }
 }
 
-internal fun publishTaskNameFor(module: AmperModule, repository: RepositoriesModulePart.Repository): TaskName =
+internal fun publishTaskNameFor(module: AmperModule, repository: PublicationRepository): TaskName =
     ModuleTaskTypes.Publish(repository.id).getTaskName(module)
 
-// TODO: Still in use. Redesign/remove
+@Suppress("DEPRECATION") // TODO: Still in use. Redesign/remove
 fun ProjectTasksBuilder.setupCustomTaskDependencies() {
     allModules().withEach {
         val tasksSettings = module.parts.filterIsInstance<ModuleTasksPart>().singleOrNull() ?: return@withEach

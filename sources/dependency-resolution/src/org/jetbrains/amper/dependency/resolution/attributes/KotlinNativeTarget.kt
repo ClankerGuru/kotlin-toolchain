@@ -5,7 +5,7 @@
 package org.jetbrains.amper.dependency.resolution.attributes
 
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Variant
+import org.jetbrains.gradle.module.metadata.format.Variant
 
 sealed class KotlinNativeTarget(override val value: String) : AttributeValue {
     companion object : Attribute<KotlinNativeTarget> {
@@ -13,6 +13,10 @@ sealed class KotlinNativeTarget(override val value: String) : AttributeValue {
 
         override fun fromString(value: String): KotlinNativeTarget {
             return ResolutionPlatform.entries.firstOrNull { it.nativeTarget == value }?.let(::Known) ?: Unknown(value)
+        }
+
+        fun fromPlatform(platform: ResolutionPlatform): KotlinNativeTarget? {
+            return platform.nativeTarget?.let{ Known(platform) }
         }
     }
 

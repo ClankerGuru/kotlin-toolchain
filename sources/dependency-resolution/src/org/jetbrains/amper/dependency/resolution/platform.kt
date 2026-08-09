@@ -9,7 +9,7 @@ import org.jetbrains.amper.dependency.resolution.attributes.KotlinPlatformType
 import org.jetbrains.amper.dependency.resolution.attributes.getAttributeValue
 import org.jetbrains.amper.dependency.resolution.attributes.hasKotlinPlatformType
 import org.jetbrains.amper.dependency.resolution.attributes.hasNoAttribute
-import org.jetbrains.amper.dependency.resolution.metadata.json.module.Variant
+import org.jetbrains.gradle.module.metadata.format.Variant
 
 /**
  * This enum contains leaf platforms, dependencies resolution could be requested for.
@@ -58,10 +58,10 @@ enum class ResolutionPlatform(
     MINGW_X64(PlatformType.NATIVE),
 
     // ANDROID_NATIVE -> NATIVE
-    ANDROID_NATIVE_ARM32(PlatformType.NATIVE),
-    ANDROID_NATIVE_ARM64(PlatformType.NATIVE),
-    ANDROID_NATIVE_X64(PlatformType.NATIVE),
-    ANDROID_NATIVE_X86(PlatformType.NATIVE);
+    ANDROID_ARM32(PlatformType.NATIVE),
+    ANDROID_ARM64(PlatformType.NATIVE),
+    ANDROID_X64(PlatformType.NATIVE),
+    ANDROID_X86(PlatformType.NATIVE);
 
     val nativeTarget: String? = if (type == PlatformType.NATIVE) name.lowercase() else null
     val wasmTarget: String? = if (type == PlatformType.WASM) name.lowercase().substringAfter("_") else null

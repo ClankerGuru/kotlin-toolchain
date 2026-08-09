@@ -10,9 +10,9 @@ Fragments:
     Settings: {
       android: <default> {
         applicationId: <default> org.example.namespace
-        compileSdk: <default> 36
+        compileSdk: <default> 37
         maxSdk: <default> null
-        minSdk: <default> 23
+        minSdk: <default> 24
         namespace: <default> org.example.namespace
         parcelize: <default> {
           additionalAnnotations: <default> [
@@ -31,7 +31,7 @@ Fragments:
           enabled: <default> false
           propertiesFile: <default> keystore.properties
         }
-        targetSdk: <default> 36
+        targetSdk: <default> 37
         versionCode: <default> 1
         versionName: <default> unspecified
       }
@@ -39,7 +39,7 @@ Fragments:
         enabled: <default> false
         experimental: <default> {
           hotReload: <default> {
-            version: <default> 1.1.1
+            version: <default> 1.2.0
           }
         }
         resources: <default> {
@@ -47,7 +47,7 @@ Fragments:
           nameOfResClass: <default> Res
           packageName: <default>
         }
-        version: <default> 1.10.3
+        version: <default> 1.11.1
       }
       java: <default> {
         annotationProcessing: <default> {
@@ -91,9 +91,13 @@ Fragments:
         }
         allWarningsAsErrors: <default> false
         apiVersion: <default> null
-        compileIncrementally: <default> true
+        compileIncrementally: <default> false
         compilerPlugins: <default> [
         ]
+        dataframe: <default> {
+          enabled: <default> false
+          version: <default> 1.0.0-Beta5
+        }
         debug: <default> null
         freeCompilerArgs: <default> null
         jsPlainObjects: <default> {
@@ -104,7 +108,7 @@ Fragments:
           }
           processors: <default> [
           ]
-          version: <default> 2.3.7
+          version: <default> 2.3.9
         }
         languageFeatures: <default> null
         languageVersion: <default> null
@@ -133,7 +137,7 @@ Fragments:
         serialization: <default> {
           enabled: <default> false
           format: <default> null
-          version: <default> 1.10.0
+          version: <default> 1.11.0
         }
         suppressWarnings: <default> false
         verbose: <default> false
@@ -151,6 +155,10 @@ Fragments:
       native: <default> null
       publishing: <default> {
         artifactId: <default> null
+        checksums: <default> [
+          - md5
+          - sha1
+        ]
         enabled: <default> false
         group: <default> null
         mavenCentral: <default> {
@@ -196,9 +204,9 @@ Fragments:
     Settings: {
       android: <default> {
         applicationId: <default> org.example.namespace
-        compileSdk: <default> 36
+        compileSdk: <default> 37
         maxSdk: <default> null
-        minSdk: <default> 23
+        minSdk: <default> 24
         namespace: <default> org.example.namespace
         parcelize: <default> {
           additionalAnnotations: <default> [
@@ -217,7 +225,7 @@ Fragments:
           enabled: <default> false
           propertiesFile: <default> keystore.properties
         }
-        targetSdk: <default> 36
+        targetSdk: <default> 37
         versionCode: <default> 1
         versionName: <default> unspecified
       }
@@ -225,7 +233,7 @@ Fragments:
         enabled: <default> false
         experimental: <default> {
           hotReload: <default> {
-            version: <default> 1.1.1
+            version: <default> 1.2.0
           }
         }
         resources: <default> {
@@ -233,7 +241,7 @@ Fragments:
           nameOfResClass: <default> Res
           packageName: <default>
         }
-        version: <default> 1.10.3
+        version: <default> 1.11.1
       }
       java: <default> {
         annotationProcessing: <default> {
@@ -277,9 +285,13 @@ Fragments:
         }
         allWarningsAsErrors: <default> false
         apiVersion: <default> null
-        compileIncrementally: <default> true
+        compileIncrementally: <default> false
         compilerPlugins: <default> [
         ]
+        dataframe: <default> {
+          enabled: <default> false
+          version: <default> 1.0.0-Beta5
+        }
         debug: <default> null
         freeCompilerArgs: <default> null
         jsPlainObjects: <default> {
@@ -290,7 +302,7 @@ Fragments:
           }
           processors: <default> [
           ]
-          version: <default> 2.3.7
+          version: <default> 2.3.9
         }
         languageFeatures: <default> null
         languageVersion: <default> null
@@ -319,7 +331,7 @@ Fragments:
         serialization: <default> {
           enabled: <default> false
           format: <default> null
-          version: <default> 1.10.0
+          version: <default> 1.11.0
         }
         suppressWarnings: <default> false
         verbose: <default> false
@@ -337,6 +349,10 @@ Fragments:
       native: <default> null
       publishing: <default> {
         artifactId: <default> null
+        checksums: <default> [
+          - md5
+          - sha1
+        ]
         enabled: <default> false
         group: <default> null
         mavenCentral: <default> {
@@ -378,16 +394,8 @@ Artifacts:
   [android]
     Fragments:
       test
-Repositories:
+Repositories for resolution:
   - id: mavenCentral
     url: https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
-    publish: false
-    resolve: true
-    username: null
-    password: null
   - id: mavenGoogle
     url: https://maven.google.com
-    publish: false
-    resolve: true
-    username: null
-    password: null

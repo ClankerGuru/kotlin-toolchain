@@ -9,7 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.CliContext
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.AmperUserCacheRoot
@@ -23,8 +23,9 @@ import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.processes.LoggingProcessOutputListener
-import org.jetbrains.amper.processes.ProcessInput
-import org.jetbrains.amper.processes.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
+import org.jetbrains.amper.processes.pipe.ProcessPipe
 import org.jetbrains.amper.processes.runProcess
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -61,7 +62,8 @@ class IosBuildTask(
     override val isTest: Boolean
         get() = false
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val projectInitialInfo = dependenciesResult.requireSingleDependency<ManageXCodeProjectTask.Result>()
         val prebuildResult = dependenciesResult.requireSingleDependency<IosPreBuildTask.Result>()
         val xcodeSettings = projectInitialInfo.getResolvedXcodeSettings(buildType)
@@ -82,7 +84,7 @@ class IosBuildTask(
             this += "-sdk"; this += platform.sdk
             this += "${BuildSettingNames.OBJROOT}=${objRootPath.pathString}"
             this += "${BuildSettingNames.SYMROOT}=${symRootPath.pathString}"
-            this += "KOTLIN_CLI_WRAPPER_PATH=${CliContext.wrapperScriptPath.absolutePathString()}"
+            this += "KOTLIN_CLI_WRAPPER_PATH=${ProjectCliContext.wrapperScriptPath.absolutePathString()}"
             if (!platform.isIosSimulator && !xcodeSettings.hasTeamId && !xcodeSettings.isSigningDisabled) {
                 logger.warn("`DEVELOPMENT_TEAM` build setting is not detected in the Xcode project. " +
                         "Adding `CODE_SIGNING_ALLOWED=NO` to disable signing. " +
@@ -94,7 +96,11 @@ class IosBuildTask(
 
         coroutineScope {
             val executable = prepareLogParsingUtility()
-            val pipe = ProcessInput.Pipe()
+            val fullXcodebuildLog = taskOutputPath.path / "xcodebuild.log"
+            val pipe = ProcessPipe(
+                includeStderr = true,
+                eavesDroppingListener = FileLoggingProcessOutputListener(fullXcodebuildLog),
+            )
 
             logger.info("Using xcbeautify ($XCBEAUTIFY_VERSION) to parse xcodebuild output.")
 
@@ -106,26 +112,23 @@ class IosBuildTask(
                         executable.pathString,
                         "--disable-logging", // disable big version banner - we do it ourselves
                     ),
-                    outputListener = LoggingProcessOutputListener(logger),
+                    outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger)),
                     input = pipe,
                 )
             }
 
-            val fullXcodebuildLog = taskOutputPath.path / "xcodebuild.log"
-            val outputListener = pipe.pipeInListener + FileLoggingProcessOutputListener(fullXcodebuildLog)
             spanBuilder("xcodebuild")
                 .setAmperModule(module)
                 .setListAttribute("args", xcodebuildArgs)
                 .use { span ->
-                    val result = processRunner.runProcessAndGetOutput(
+                    val result = processRunner.runProcess(
                         workingDir = workingDir,
                         command = xcodebuildArgs,
                         span = span,
                         environment = mapOf(
                             IosPreBuildTask.Result.ENV_JSON_NAME to Json.encodeToString(prebuildResult),
                         ),
-                        redirectErrorStream = true,
-                        outputListener = outputListener,
+                        outputMode = pipe,
                     )
 
                     // Ensure the parser is done to avoid putting the final log entries into the middle of the log

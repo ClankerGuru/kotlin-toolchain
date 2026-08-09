@@ -30,14 +30,19 @@ import kotlin.io.path.writeText
 
 /**
  * Generates a POM for the given [module] at this [Path].
+ *
+ * [hasMainArtifact] tells whether this publication contains a main artifact (a jar, a klib, etc.). It must be false
+ * for modules that don't produce any (modules without sources, for instance), so that the POM is marked as a
+ * POM-only publication instead of pointing at a file that doesn't exist.
  */
 fun Path.writePomFor(
     module: AmperModule,
     platform: Platform,
     publicationCoordsOverrides: PublicationCoordinatesOverrides,
     gradleMetadataComment: Boolean,
+    hasMainArtifact: Boolean,
 ) {
-    val model = generatePomModel(module, platform, publicationCoordsOverrides)
+    val model = generatePomModel(module, platform, publicationCoordsOverrides, hasMainArtifact)
     writePom(model)
 
     if (gradleMetadataComment) {
@@ -74,23 +79,54 @@ private fun Path.insertGradleMetadataComment() {
     writeText(contentWithGradleMetadataComment)
 }
 
+private fun getDependencies(
+    module: AmperModule,
+    platform: Platform,
+    publicationCoordsOverrides: PublicationCoordinatesOverrides
+): Pair<List<Dependency>, DependencyManagement?> =
+    if (platform == Platform.COMMON && module.leafPlatforms.contains(Platform.JVM)) {
+        // We make the root pom.xml depend on the JVM-specific artifact of our library.
+        // This way, Maven builds can reference KMP libraries without adding the '-jvm' suffix.
+        val jvmCoords = module.publicationCoordinates(Platform.JVM)
+
+        val jvmDependency = Dependency()
+        jvmDependency.groupId = jvmCoords.groupId
+        jvmDependency.artifactId = jvmCoords.artifactId
+        jvmDependency.version = jvmCoords.version
+        jvmDependency.scope = "compile"
+
+        [jvmDependency] to null
+    } else {
+        val fragment = module.singleProductionFragmentOrNull(platform)
+            ?: error("Cannot generate pom for module '${module.userReadableName}': expected a single fragment for platform $platform")
+
+        // FIXME [distinct] can be error prone here, because we (I guess) have no guarantees about [externalDependencies] equality.
+        val [bomDependencies, regularDependencies] = fragment.ancestralPath()
+            .flatMap { it.externalDependencies }
+            .distinct()
+            .partition { it is BomDependency }
+        val bomPomDependencies = bomDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
+        val regularPomDependencies = regularDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
+
+        val dependencyManagement = if (bomDependencies.isNotEmpty()) {
+            DependencyManagement().apply { dependencies.addAll(bomPomDependencies) }
+        } else null
+
+        regularPomDependencies to dependencyManagement
+    }
+
 private fun generatePomModel(
     module: AmperModule,
     platform: Platform,
     publicationCoordsOverrides: PublicationCoordinatesOverrides,
+    hasMainArtifact: Boolean,
 ): Model {
     val coords = module.publicationCoordinates(platform)
     val fragment = module.singleProductionFragmentOrNull(platform)
         ?: error("Cannot generate pom for module '${module.userReadableName}': expected a single fragment for platform $platform")
     val publishSettings = fragment.settings.publishing
 
-    // FIXME [distinct] can be error prone here, because we (I guess) have no guarantees about [externalDependencies] equality.
-    val [bomDependencies, regularDependencies] = fragment.ancestralPath()
-        .flatMap { it.externalDependencies }
-        .distinct()
-        .partition { it is BomDependency }
-    val bomPomDependencies = bomDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
-    val regularPomDependencies = regularDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
+    val [regularPomDependencies, dependencyManagement] = getDependencies(module, platform, publicationCoordsOverrides)
 
     val model = Model()
     model.modelVersion = "4.0.0"
@@ -108,13 +144,23 @@ private fun generatePomModel(
     model.version = coords.version
     model.dependencies.addAll(regularPomDependencies)
 
-    if (bomDependencies.isNotEmpty()) {
-        model.dependencyManagement = DependencyManagement().apply { dependencies.addAll(bomPomDependencies) }
+    if (dependencyManagement != null) {
+        model.dependencyManagement = dependencyManagement
     }
 
     model.licenses = publishSettings.pom.licenses.map { it.toMavenLicense() }
     model.developers = publishSettings.pom.developers.map { it.toMavenDeveloper() }
     model.scm = publishSettings.pom.scm.toMavenScmOrNull()
+    model.packaging = when {
+        // Maven-based consumers locate the main artifact using the packaging type and consider the whole module
+        // missing when the corresponding file is absent (this is what Gradle's mavenLocal() does, for instance).
+        // Without a main artifact, this publication only provides dependencies, just like a POM-only publication.
+        !hasMainArtifact -> "pom"
+        platform == Platform.COMMON -> "pom"
+        platform == Platform.ANDROID -> "aar"
+        platform == Platform.JVM -> "jar"
+        else -> "klib"
+    }
 
     return model
 }
@@ -149,7 +195,7 @@ private fun Notation.toPomDependency(
     platform: Platform,
     publicationCoordsOverrides: PublicationCoordinatesOverrides,
 ): Dependency = when (this) {
-    is MavenDependencyBase -> toPomDependency(publicationCoordsOverrides)
+    is MavenDependencyBase -> toPomDependency(platform, publicationCoordsOverrides)
     is LocalModuleDependency -> toPomDependency(platform)
     is DefaultScopedNotation -> error("Dependency type ${this::class.simpleName} is not supported for pom.xml publication")
 }
@@ -171,8 +217,13 @@ private fun AmperModule.singleProductionFragmentOrNull(platform: Platform) = if 
     leafFragments.singleOrNull { !it.isTest && it.platforms == setOf(platform) }
 }
 
-private fun MavenDependencyBase.toPomDependency(publicationCoordsOverrides: PublicationCoordinatesOverrides): Dependency {
-    val effectiveCoordinates = publicationCoordsOverrides.actualCoordinatesFor(toDrMavenCoordinates())
+private fun MavenDependencyBase.toPomDependency(
+    platform: Platform,
+    publicationCoordsOverrides: PublicationCoordinatesOverrides,
+): Dependency {
+    // Each platform POM must declare the variant of the dependency that this very platform resolves to,
+    // because consumers of a platform POM don't have Gradle metadata to select a variant themselves.
+    val effectiveCoordinates = publicationCoordsOverrides.actualCoordinatesFor(toDrMavenCoordinates(), platform)
 
     val dependency = Dependency()
     dependency.groupId = effectiveCoordinates.groupId

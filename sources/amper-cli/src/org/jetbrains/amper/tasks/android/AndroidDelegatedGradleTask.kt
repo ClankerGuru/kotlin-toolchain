@@ -8,8 +8,8 @@ import org.jetbrains.amper.android.AndroidBuildRequest
 import org.jetbrains.amper.android.AndroidModuleData
 import org.jetbrains.amper.android.ResolvedDependency
 import org.jetbrains.amper.android.runAndroidBuild
-import org.jetbrains.amper.cli.AmperBuildLogsRoot
-import org.jetbrains.amper.cli.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperBuildLogsRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
 import org.jetbrains.amper.engine.Task
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -50,7 +50,8 @@ abstract class AndroidDelegatedGradleTask(
     override val taskName: TaskName,
 ) : Task {
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val runtimeClasspath = runtimeClasspath(dependenciesResult)
 
         val moduleGradlePath = module.gradlePath(projectRoot)

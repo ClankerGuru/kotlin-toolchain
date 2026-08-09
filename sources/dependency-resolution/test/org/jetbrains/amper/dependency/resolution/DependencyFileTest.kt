@@ -308,7 +308,7 @@ class DependencyFileTest: BaseDRTest() {
     @Test
     fun `org_jetbrains_kotlinx kotlinx_coroutines_core 1_9_0 check metadata`() = runDrTest {
         Context {
-            platforms = setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID)
+            platforms = setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID, ResolutionPlatform.JS)
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL)
             cache = {
                 amperCache = amperPath
@@ -447,7 +447,7 @@ class DependencyFileTest: BaseDRTest() {
     @Test
     fun `org_jetbrains_kotlinx kotlinx_datetime 0_4_0`() = runDrTest {
         Context {
-            platforms = setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID)
+            platforms = setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID, ResolutionPlatform.JS)
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL)
             cache = {
                 amperCache = amperPath
@@ -534,6 +534,10 @@ class DependencyFileTest: BaseDRTest() {
 
             // check source set platforms
             val commonPlatforms = setOf(
+                ResolutionPlatform.ANDROID_ARM32,
+                ResolutionPlatform.ANDROID_ARM64,
+                ResolutionPlatform.ANDROID_X64,
+                ResolutionPlatform.ANDROID_X86,
                 ResolutionPlatform.IOS_ARM64,
                 ResolutionPlatform.IOS_SIMULATOR_ARM64,
                 ResolutionPlatform.IOS_X64,

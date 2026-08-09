@@ -15,9 +15,9 @@ import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.dependency.resolution.DependencyNode
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
-import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.engine.Task
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
+import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.DefaultScopedNotation
 import org.jetbrains.amper.frontend.Platform
@@ -27,12 +27,14 @@ import org.jetbrains.amper.frontend.dr.resolver.flow.toPlatform
 import org.jetbrains.amper.frontend.dr.resolver.flow.toResolutionPlatform
 import org.jetbrains.amper.frontend.dr.resolver.getExternalDependencies
 import org.jetbrains.amper.frontend.fragmentsTargeting
-import org.jetbrains.amper.frontend.mavenResolveRepositories
+import org.jetbrains.amper.frontend.internalSettings
+import org.jetbrains.amper.frontend.testInternalSettings
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.incrementalcache.ResultWithSerializable
 import org.jetbrains.amper.incrementalcache.execute
 import org.jetbrains.amper.maven.publish.PublicationCoordinatesOverride
 import org.jetbrains.amper.maven.publish.PublicationCoordinatesOverrides
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.serialization.paths.SerializablePath
 import org.jetbrains.amper.tasks.CommonTaskUtils.userReadableList
 import org.jetbrains.amper.telemetry.setListAttribute
@@ -59,6 +61,7 @@ internal data class ExternalDependenciesResolutionResult(
  * a plain list of dependencies. It reuses the same cache that [ResolveExternalDependenciesTask],
  * so that in general graph will be deserialized from the cache entry.
  */
+context(_: ProblemReporter)
 internal suspend fun CliReportingMavenResolver.doResolveExternalDependencies(
     platform: Platform,
     isTest: Boolean,
@@ -108,9 +111,9 @@ class ResolveExternalDependenciesTask(
         coordinateOverridesForPublishing = PublicationCoordinatesOverrides(),
     )
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
         // order in compileDependencies is important (classpath is generally (and unfortunately!) order-dependent),
         // but the current implementation requires a full review of it
@@ -149,6 +152,7 @@ class ResolveExternalDependenciesTask(
     companion object {
         private val logger = LoggerFactory.getLogger(ResolveExternalDependenciesTask::class.java)
 
+        context(_: ProblemReporter)
         internal suspend fun resolveModuleDependencies(
             resolutionPlatform: ResolutionPlatform,
             userCacheRoot: AmperUserCacheRoot,
@@ -197,12 +201,15 @@ class ResolveExternalDependenciesTask(
 
                     val result = try {
                         val moduleDependenciesRoot = moduleDependencies.allLeafPlatformsGraph(isTest)
+                        val internalSettings = if (isTest) module.testInternalSettings else module.internalSettings
                         incrementalCache.execute(
                             key = cacheEntryKey,
                             inputValues = mapOf(
                                 "userCacheRoot" to userCacheRoot.path.pathString,
                                 "dependencies" to moduleDependenciesRoot.children.flatMap { it.getExternalDependencies() }
                                     .joinToString("|"),
+                                // FIXME this is not completely correct, we also need to account for exclusions in transitive module dependencies
+                                "excludedDependencies" to internalSettings.excludeDependencies.joinToString("|"),
                                 "repositories" to repositories.joinToString("|"),
                                 "resolvePlatform" to resolutionPlatform.type.value,
                                 "resolveNativeTarget" to (resolutionPlatform.nativeTarget ?: ""),
@@ -222,6 +229,7 @@ class ResolveExternalDependenciesTask(
                             val runtimeClasspath = runtimeDependenciesRootNode?.dependencyPaths() ?: emptyList()
 
                             val publicationCoordsOverrides = getPublicationCoordinatesOverrides(
+                                platform = resolutionPlatform.toPlatform(),
                                 compileDependenciesRootNode = compileDependenciesRootNode,
                                 runtimeDependenciesRootNode = runtimeDependenciesRootNode,
                             )
@@ -287,18 +295,20 @@ class ResolveExternalDependenciesTask(
         }
 
         private fun getPublicationCoordinatesOverrides(
+            platform: Platform,
             compileDependenciesRootNode: DependencyNode,
             runtimeDependenciesRootNode: DependencyNode?,
         ): PublicationCoordinatesOverrides {
-            val compileOverrides = compileDependenciesRootNode.children.getOverridesForDirectDeps()
+            val compileOverrides = compileDependenciesRootNode.children.getOverridesForDirectDeps(platform)
             val runtimeOverrides = runtimeDependenciesRootNode
                 ?.children
-                ?.getOverridesForDirectDeps(directDependencyCondition = { (notation as? DefaultScopedNotation)?.compile == false })
+                ?.getOverridesForDirectDeps(platform, directDependencyCondition = { (notation as? DefaultScopedNotation)?.compile == false })
                 ?: emptyList()
             return PublicationCoordinatesOverrides(compileOverrides + runtimeOverrides)
         }
 
         private fun List<DependencyNode>.getOverridesForDirectDeps(
+            platform: Platform,
             directDependencyCondition: DirectFragmentDependencyNode.() -> Boolean = { true },
         ): List<PublicationCoordinatesOverride> = this
             .filterIsInstance<DirectFragmentDependencyNode>()
@@ -309,6 +319,7 @@ class ResolveExternalDependenciesTask(
                 val coordinatesForPublishing = node.getMavenCoordinatesForPublishing()
                 if (coordinatesOriginal != coordinatesForPublishing) {
                     PublicationCoordinatesOverride(
+                        platform = platform,
                         originalCoordinates = coordinatesOriginal,
                         variantCoordinates = coordinatesForPublishing,
                     )

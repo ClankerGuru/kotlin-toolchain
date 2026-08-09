@@ -12,10 +12,12 @@ modules:
   - repository-restrictions
   - sources/amper-build-info
   - sources/amper-cli
-  - sources/amper-compose-hot-reload-recompiler-extension
-  - sources/amper-crypto
+  - sources/amper-compose-hot-reload
+  - sources/amper-events
   - sources/amper-jdk-provisioning
+  - sources/amper-junit-event-protocol
   - sources/amper-junit-listeners
+  - sources/amper-kotlin-native
   - sources/amper-libraries-for-idea
   - sources/amper-maven-converter
   - sources/amper-maven-plugin-download
@@ -25,6 +27,7 @@ modules:
   - sources/amper-project-templates
   - sources/amper-project-templates/amper-project-template-resources
   - sources/amper-telemetry
+  - sources/amper-test-events
   - sources/amper-wrapper
   - sources/android-integration/amper-android-gradle-api
   - sources/android-integration/amper-android-gradle-plugin
@@ -40,7 +43,6 @@ modules:
   - sources/extensibility/amper-schema-processor
   - sources/frontend-api
   - sources/frontend/dr
-  - sources/frontend/plain/amper-psi
   - sources/frontend/plain/parserutil-stub
   - sources/frontend/plain/toml-psi
   - sources/frontend/plain/yaml-psi
@@ -49,16 +51,23 @@ modules:
   - sources/java-incremental-compilation/amper-jic-runner
   - sources/java-incremental-compilation/intellij-build-zip
   - sources/java-incremental-compilation/jvm-inc-builder
+  - sources/libraries/apple-simulator-manager
   - sources/libraries/async-processes
   - sources/libraries/binary-compatibility-validation
   - sources/libraries/compose-resources
+  - sources/libraries/compress
   - sources/libraries/concurrency
+  - sources/libraries/gradle-module-metadata
   - sources/libraries/incremental-cache
   - sources/libraries/jetbrains-jdk-list
+  - sources/libraries/kotlin-native-rules
+  - sources/libraries/kotlin-project-structure-metadata
   - sources/libraries/maven-central-configuration
   - sources/libraries/maven-central-portal-publisher-client
   - sources/libraries/maven-plugin-xml-parser
   - sources/libraries/nio-filechannels
+  - sources/libraries/path-watching-service
+  - sources/libraries/pgp
   - sources/libraries/serialization-extended
   - sources/libraries/stdlib-extended
   - sources/libraries/system-info

@@ -4,15 +4,14 @@
 
 package org.jetbrains.amper.tasks.native
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.UserReadableError
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.downloadNativeCompiler
 import org.jetbrains.amper.compilation.serializableKotlinSettings
+import org.jetbrains.amper.concurrency.mapConcurrently
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.GenerateKlibsForIdeTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
@@ -21,8 +20,11 @@ import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.incrementalcache.executeForFiles
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
+import org.jetbrains.amper.stdlib.collections.distinctBy
 import org.jetbrains.amper.stdlib.io.path.cleanDirectoryExcept
+import org.jetbrains.amper.stdlib.io.path.createRegularFileIfNotExists
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
@@ -33,6 +35,11 @@ import org.jetbrains.amper.tasks.artifacts.api.Quantifier
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
+import kotlin.io.path.absolutePathString
+import kotlin.io.path.createParentDirectories
+import kotlin.io.path.deleteRecursively
+import kotlin.io.path.div
+import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
@@ -48,10 +55,13 @@ internal class NativeCInteropGenerateKlibTask(
     override val taskName: TaskName,
     private val jdkProvider: JdkProvider,
     private val processRunner: ProcessRunner,
+    private val ignorePlatformFailures: Boolean,
 ) : ArtifactTaskBase(), BuildTask, GenerateKlibsForIdeTask {
     init {
         require(platform.isLeaf) { "Expected a leaf platform, got: $platform" }
     }
+
+    private val leafFragment = module.leafFragments.first { it.platform == platform && !isTest }
 
     private val defFileArtifacts by Selectors.fromMatchingFragments(
         type = CinteropDefFileArtifact::class,
@@ -65,81 +75,120 @@ internal class NativeCInteropGenerateKlibTask(
         buildOutputRoot = buildOutputRoot,
         module = module,
         platform = platform,
+        path = leafFragment.generatedCinteropKlibsDirPath(buildOutputRoot.path)!!,
     )
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
-        data class CinteropEntry(
-            val defFile: Path,
-            val associatedWith: Fragment,
-        )
-
         val inputDefFiles = buildList {
             defFileArtifacts.forEach {
-                add(CinteropEntry(it.path, it.fragment))
+                add(it.path)
             }
             for (fragment in fragments) {
                 val path = fragment.cinteropPath?.takeIf { it.isDirectory() } ?: continue
-                for (defFile in path.listDirectoryEntries("*.def")) {
-                    add(CinteropEntry(defFile, fragment))
-                }
+                addAll(path.listDirectoryEntries("*.def"))
             }
         }
 
+        inputDefFiles.distinctBy(
+            selector = { it.nameWithoutExtension },
+            onDuplicates = { name, entries ->
+                val conflictingPaths = entries.joinToString { it.absolutePathString() }
+                userReadableError("Got multiple cinterop definitions with the name `$name`: $conflictingPaths")
+            }
+        )
+
         if (inputDefFiles.isEmpty()) {
             logger.debug("No .def files found, bailing out")
-            cleanDirectory(outputKlibsDirectoryArtifact.path)
+            outputKlibsDirectoryArtifact.path.deleteRecursively()
             return EmptyTaskResult
         }
 
         val targetLeafFragment = module.leafFragments.single { it.platform == platform && !it.isTest }
         val kotlinCompilerVersion = targetLeafFragment.serializableKotlinSettings().compilerVersion
 
-        coroutineScope {
-            val relevantOutputs = inputDefFiles.map { (defFile, associatedWith) ->
-                async {
-                    incrementalCache.execute(
-                        key = "${taskName.id.value}-${defFile.nameWithoutExtension}",
-                        inputValues = mapOf(
-                            "target" to platform.nameForCompiler,
-                            "kotlinVersion" to kotlinCompilerVersion,
-                        ),
-                        inputFiles = listOf(defFile),
-                    ) {
-                        val cinteropName = defFile.nameWithoutExtension
-                        val outputKlib = outputKlibsDirectoryArtifact.getPathForKlib(
-                            name = cinteropName,
-                            defOriginFragment = associatedWith,
-                        )
-                        cleanDirectory(outputKlib.parent)
+        val results = inputDefFiles.mapConcurrently { defFile ->
+            val cinteropName = defFile.nameWithoutExtension
+            try {
+                val includeDir = defFile.parent.resolve("include").takeIf { it.exists() }
+                incrementalCache.executeForFiles(
+                    key = "${taskName.id.value}-$cinteropName",
+                    inputValues = mapOf(
+                        "target" to platform.nameForCompiler,
+                        "kotlinVersion" to kotlinCompilerVersion,
+                    ),
+                    inputFiles = listOf(defFile) + listOfNotNull(includeDir),
+                ) {
+                    val outputKlib = outputKlibsDirectoryArtifact.path / module.cinteropKlibFileName(cinteropName)
+                    outputKlib.createParentDirectories()
 
-                        val nativeCompiler =
-                            downloadNativeCompiler(kotlinCompilerVersion, userCacheRoot, jdkProvider)
-                        val args = buildList {
-                            add("-def")
-                            add(defFile.pathString)
-                            add("-target")
-                            add(platform.nameForCompiler)
-                            add("-o")
-                            add(outputKlib.pathString)
+                    val nativeCompiler =
+                        downloadNativeCompiler(kotlinCompilerVersion, userCacheRoot, jdkProvider)
+                    val args = buildList {
+                        add("-def")
+                        add(defFile.pathString)
+                        add("-target")
+                        add(platform.nameForCompiler)
+                        add("-o")
+                        add(outputKlib.pathString)
+                        // The klib name must be unique across the whole compilation classpath, and the bare cinterop
+                        // name is not (it comes from a .def file name, which any dependency may also use).
+                        add("-Xmodule-name")
+                        add(module.cinteropKlibModuleName(cinteropName))
+                        includeDir?.let {
+                            add("-compiler-option")
+                            add("-I${it.absolutePathString()}")
                         }
+                    }
 
-                        logger.info("Running cinterop '$cinteropName' for platform '${platform.pretty}'...")
-                        nativeCompiler.cinterop(processRunner, args)
+                    logger.info("Running cinterop '$cinteropName' for platform '${platform.pretty}'...")
+                    nativeCompiler.cinterop(processRunner, args)
 
-                        IncrementalCache.ExecutionResult(listOf(outputKlib))
-                    }.outputFiles.single()
+                    [outputKlib]
+                }.single().let { CinteropResult(it) }
+            } catch (e: UserReadableError) {
+                if (ignorePlatformFailures) {
+                    logger.warn(e.message)
+                    CinteropResult(
+                        // A marker for the commonizer to include the failed target anyway
+                        outputFile = (outputKlibsDirectoryArtifact.path /
+                                "${module.cinteropKlibFileName(cinteropName)}.failed")
+                            .createRegularFileIfNotExists(),
+                        isSuccess = false,
+                    )
+                } else {
+                    logger.error(e.message)
+                    CinteropResult(null, isSuccess = false)
                 }
-            }.awaitAll()
-
-            // Clean any stale output Klibs
-            cleanDirectoryExcept(outputKlibsDirectoryArtifact.path, relevantOutputs)
+            }
         }
 
-        return EmptyTaskResult
+        if (!ignorePlatformFailures && results.any { !it.isSuccess }) {
+            userReadableError("cinterop processing failed for ${leafFragment.platform}, see the errors above")
+        }
+
+        // Clean any stale output Klibs
+        val relevantOutputs = results.mapNotNull { it.outputFile }
+        cleanDirectoryExcept(outputKlibsDirectoryArtifact.path, relevantOutputs)
+
+        return Result(
+            outputKlibsDirectoryArtifact.path,
+            platform,
+        )
+
     }
+
+    private class CinteropResult(
+        val outputFile: Path?,
+        val isSuccess: Boolean = true,
+    )
+
+    data class Result(
+        val path: Path,
+        val platform: Platform,
+    ) : TaskResult
 
     override val buildType: BuildType?
         get() = null

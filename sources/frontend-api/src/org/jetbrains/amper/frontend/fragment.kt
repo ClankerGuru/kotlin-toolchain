@@ -86,9 +86,10 @@ interface Fragment {
     val composeResourcesPath: Path
 
     /**
-     * Whether any processable files are present in [composeResourcesPath].
+     * Paths to the source directories specific for Android.
      */
-    val hasAnyComposeResources: Boolean
+    @UsedInIdePlugin
+    val sourceAndroidConventionPaths: SourceAndroidConventionPaths?
 
     /**
      * Paths to the generated source roots that will be used to build the fragment.
@@ -107,6 +108,43 @@ interface Fragment {
      */
     @UsedInIdePlugin
     fun generatedClassDirs(buildOutputRoot: Path): List<Path>
+
+    /**
+     * Path to converted Compose resources that can be used on the runtime to access the resources.
+     */
+    @UsedInIdePlugin
+    fun preparedComposeResourcesConventionPath(buildOutputRoot: Path): Path
+
+    /**
+     * A path to the directory where all the cinterop generated/commonized klibs are for this fragment.
+     *
+     * - If this is a fragment with a *single platform*,
+     *   there are `.klib` archives in the directory for all the `.def` files of the *refined closure* of this fragment.
+     * - If this is a multi-platform fragment, then `null` is returned here.
+     *
+     * Always returns `null` for the fragments that do not support `cinterop` ([cinteropPath] is `null`).
+     *
+     * NOTE: For commonized cinterop libraries use [AmperModule.commonizedCinteropLibrariesRoot].
+     */
+    @UsedInIdePlugin
+    fun generatedCinteropKlibsDirPath(buildOutputRoot: Path): Path?
+
+    /**
+     * Concrete paths of the klibs/exploded klibs generated from the cinterop files.
+     * These libraries are needed in the IDE to enable correct code-insight for the native definitions.
+     *
+     * The contents of these paths are populated during the build or using the `ide-integration` command.
+     * Some paths may not exist if the generation failed for that platform.
+     *
+     * All the paths are children of [generatedCinteropKlibsDirPath] of *some* fragment in the same [module].
+     */
+    @UsedInIdePlugin
+    @Deprecated(
+        "This function no longer correctly predicts the build output. " +
+                "Use `generatedCinteropKlibsDirPath` or `AmperModule.commonizedCinteropLibrariesRoot` instead " +
+                "and enumerate file entries within after the build.",
+    )
+    fun generatedCinteropKlibPaths(buildOutputRoot: Path): List<Path>
 }
 
 /**

@@ -23,20 +23,22 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jetbrains.amper.cli.AmperBuildLogsRoot
-import org.jetbrains.amper.cli.UserReadableError
 import org.jetbrains.amper.cli.commands.AmperSubcommand
+import org.jetbrains.amper.cli.context.AmperBuildLogsRoot
+import org.jetbrains.amper.cli.context.AmperProjectLogsRoot
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.downloader.Downloader
 import org.jetbrains.amper.core.extract.ExtractOptions
 import org.jetbrains.amper.core.extract.extractFileToCacheLocation
 import org.jetbrains.amper.intellij.CommandLineUtils
 import org.jetbrains.amper.processes.PrintToTerminalProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runProcess
-import org.jetbrains.amper.processes.runProcessWithInheritedIO
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.system.info.SystemInfo
+import org.jetbrains.amper.util.openBrowser
 import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.Path
@@ -107,19 +109,23 @@ internal class JaegerToolCommand : AmperSubcommand(name = "jaeger") {
                 }
 
 
-                val exitCode = runProcess(
+                val result = runProcess(
                     command = CommandLineUtils.quoteCommandLineForCurrentPlatform(cmd),
-                    outputListener = PrintToTerminalProcessOutputListener(terminal),
+                    outputMode = ProcessOutputMode.Inherit,
                 )
-                if (exitCode != 0) {
-                    userReadableError("${executable.name} exited with code $exitCode")
+                if (result.exitCode != 0) {
+                    userReadableError("${executable.name} exited with code ${result.exitCode}")
                 }
             }
         }
     }
 
     private suspend fun importTraces() = coroutineScope {
-        val traceFiles = findTraceFiles()
+        val cliContext = findCliContext()
+        if (cliContext !is ProjectCliContext) {
+            return@coroutineScope
+        }
+        val traceFiles = cliContext.projectLogsRoot.findOpenTelemetryTraceFiles()
         if (traceFiles.isEmpty()) {
             terminal.println("No trace files found, do nothing")
             return@coroutineScope
@@ -133,30 +139,21 @@ internal class JaegerToolCommand : AmperSubcommand(name = "jaeger") {
         }
     }
 
-    private suspend fun findTraceFiles(): List<Path> = coroutineScope {
-        val logsRootDir = try {
-            createCliProjectContext(
-                explicitProjectDir = null, // not customizable in this command, this is just best-effort
-                explicitBuildDir = null, // not customizable in this command, this is just best-effort
-            ).projectLogsRoot.path
-        } catch (_: UserReadableError) {
-            return@coroutineScope emptyList()
+    private fun AmperProjectLogsRoot.findOpenTelemetryTraceFiles(): List<Path> {
+        if (!path.exists()) {
+            return []
         }
-
-        if (logsRootDir.exists()) {
-            buildList {
-                for (folder in logsRootDir.listDirectoryEntries()) {
-                    val telemetryFolder = AmperBuildLogsRoot(folder).telemetryPath
-                    if (telemetryFolder.exists()) {
-                        addAll(telemetryFolder
+        return buildList {
+            for (folder in path.listDirectoryEntries()) {
+                val telemetryFolder = AmperBuildLogsRoot(folder).telemetryPath
+                if (telemetryFolder.exists()) {
+                    addAll(
+                        telemetryFolder
                             .listDirectoryEntries()
                             .filter { it.isRegularFile() && it.name.endsWith(".jsonl") }
-                        )
-                    }
+                    )
                 }
             }
-        } else {
-            emptyList()
         }
     }
 
@@ -185,23 +182,7 @@ internal class JaegerToolCommand : AmperSubcommand(name = "jaeger") {
         awaitJaegerPortReady()
         val url = "http://127.0.0.1:$port"
         terminal.println("${green("*** Opening browser $url ***")} (specify --open-browser=false to disable)")
-        openBrowser(url)
-    }
-
-    private suspend fun openBrowser(url: String) {
-        val cmd = when {
-            OsFamily.current.isWindows -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
-            OsFamily.current.isLinux -> listOf("xdg-open", url)
-            OsFamily.current.isMac -> listOf("open", url)
-            else -> return
-        }
-
-        terminal.println("Starting $cmd")
-
-        val exitCode = runProcessWithInheritedIO(command = cmd)
-        if (exitCode != 0) {
-            terminal.println("$cmd failed with exit code $exitCode")
-        }
+        openBrowser(url, terminal::println)
     }
 
     private suspend fun awaitJaegerPortReady(shouldKeepTrying: () -> Boolean = { true }) {

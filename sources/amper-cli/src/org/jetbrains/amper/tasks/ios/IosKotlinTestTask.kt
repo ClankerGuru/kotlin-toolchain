@@ -1,5 +1,5 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.tasks.ios
@@ -16,15 +16,19 @@ import org.jetbrains.amper.engine.TestTask
 import org.jetbrains.amper.engine.requireSingleDependency
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.processes.PrintToTerminalProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.NativeTestRunSettings
 import org.jetbrains.amper.tasks.TaskResult
+import org.jetbrains.amper.tasks.TestResultsFormat
 import org.jetbrains.amper.tasks.native.NativeLinkTask
+import org.jetbrains.amper.tasks.native.StructuredNativeTestProcessOutputListener
 import org.jetbrains.amper.tasks.native.toNativeTestExecutableArgs
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
+import org.jetbrains.amper.test.PrettyRenderer
+import org.jetbrains.amper.test.TeamCityRenderer
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import kotlin.io.path.absolutePathString
@@ -38,12 +42,13 @@ class IosKotlinTestTask(
     override val buildType: BuildType,
     private val processRunner: ProcessRunner,
 ) : TestTask {
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val compileTaskResult = dependenciesResult.requireSingleDependency<NativeLinkTask.Result>()
         val workingDir = module.source.moduleDir
         val executable = compileTaskResult.linkedBinary
         if (executable == null) {
-            logger.info("No test binary was found for ${platform.pretty}, skipping test run")
+            logger.debug("No test binary was found for ${platform.pretty}, skipping test run")
             return EmptyTaskResult
         }
         val chosenDevice = processRunner.pickBestDevice() ?: error("No available device")
@@ -64,11 +69,16 @@ class IosKotlinTestTask(
                 .use { span ->
                     processRunner.bootAndWaitSimulator(chosenDevice)
 
-                    val result = processRunner.runProcessAndGetOutput(
+                    val result = processRunner.runProcess(
                         workingDir = workingDir,
                         command = spawnTestsCommand,
                         span = span,
-                        outputListener = PrintToTerminalProcessOutputListener(terminal),
+                        outputMode = ProcessOutputMode.listen(StructuredNativeTestProcessOutputListener(
+                            renderer = when (runSettings.testResultsFormat) {
+                                TestResultsFormat.Pretty -> PrettyRenderer(terminal)
+                                TestResultsFormat.TeamCity -> TeamCityRenderer(terminal)
+                            },
+                        )),
                     )
                     span.setProcessResultAttributes(result)
                     if (result.exitCode != 0) {

@@ -11,8 +11,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.processes.ProcessInput
+import org.jetbrains.amper.processes.output.ProcessOutputListener
 import org.jetbrains.amper.processes.ProcessResult
-import org.jetbrains.amper.processes.runProcessAndCaptureOutput
+import org.jetbrains.amper.processes.output.ProcessOutputMode
+import org.jetbrains.amper.processes.runProcess
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.test.logs.readLogs
 import org.jetbrains.amper.test.otlp.serialization.decodeOtlpTraces
@@ -47,8 +49,7 @@ abstract class AmperCliWithWrapperTestBase {
     private val httpServer = HttpServerExtension(
         wwwRoot = Dirs.m2repository,
         wwwInterceptor = { urlPath ->
-            // TODO AMPER-5342 simplify the regex once we use 'kotlin' wrappers everywhere (including external projects)
-            val amperCliDistRegex = Regex("org/jetbrains/(kotlin|amper)/(kotlin-|amper-)?cli/(?<version>[^/]+)/.*")
+            val amperCliDistRegex = Regex("org/jetbrains/kotlin/(kotlin-)?cli/(?<version>[^/]+)/.*")
             val match = amperCliDistRegex.matchEntire(urlPath)
             if (match != null && match.groups["version"]!!.value != "1.0-SNAPSHOT") {
                 // we only want to serve 1.0-SNAPSHOT from local m2 (and serve other versions from the real maven)
@@ -116,15 +117,14 @@ abstract class AmperCliWithWrapperTestBase {
         amperJavaHomeMode: JavaHomeMode = JavaHomeMode.ForceUnset,
         customAmperScriptPath: Path? = null,
         stdin: ProcessInput = ProcessInput.Empty,
+        outputListener: ProcessOutputListener = TestReporterProcessOutputListener("amper", testReporter)
     ): AmperCliResult {
         check(workingDir.exists()) { "Cannot run Kotlin CLI: the specified working directory $workingDir does not exist." }
         check(workingDir.isDirectory()) { "Cannot run Kotlin CLI: the specified working directory $workingDir is not a directory." }
 
         val isWindows = OsFamily.current.isWindows
         val wrapper = customAmperScriptPath
-            ?: workingDir.resolve(if (isWindows) "kotlin.bat" else "kotlin").takeIf { it.exists() }
-            // TODO AMPER-5342 remove when external projects have migrated
-            ?: workingDir.resolve(if (isWindows) "amper.bat" else "amper")
+            ?: workingDir.resolve(if (isWindows) "kotlin.bat" else "kotlin")
         check(wrapper.exists()) {
             "Kotlin wrapper script not found at $wrapper\n" +
                     "You can use LocalAmperPublication.setupWrappersIn(dir) to copy wrappers into the test project dir."
@@ -144,7 +144,7 @@ abstract class AmperCliWithWrapperTestBase {
         }
         val currentPlatformForIJ = if (isWindows) Platform.WINDOWS else Platform.UNIX
         val result = amperProcessSemaphore.withPermit {
-            runProcessAndCaptureOutput(
+            runProcess(
                 workingDir = workingDir,
                 // proper quotes/escaping, workaround for the time-old bug https://bugs.openjdk.org/browse/JDK-8131908
                 command = CommandLineUtil.toCommandLine(wrapper.absolutePathString(), args, currentPlatformForIJ),
@@ -174,7 +174,7 @@ abstract class AmperCliWithWrapperTestBase {
                     putAll(environment)
                 },
                 input = stdin,
-                outputListener = TestReporterProcessOutputListener("amper", testReporter),
+                outputMode = ProcessOutputMode.listenAndCapture(listener = outputListener),
             )
         }
 
@@ -253,7 +253,7 @@ abstract class AmperCliWithWrapperTestBase {
         testReporter.publishDirectory(logsDir)
     }
 
-    private fun ProcessResult.relevantOutput(expectedExitCode: Int): String {
+    private fun ProcessResult.WithOutputs.relevantOutput(expectedExitCode: Int): String {
         val stdout = stdout.prependIndentWithEmptyMark("[amper out] ")
         val stderr = stderr.prependIndentWithEmptyMark("[amper err] ")
         return if (expectedExitCode == 0) stderr else "$stdout\n$stderr"

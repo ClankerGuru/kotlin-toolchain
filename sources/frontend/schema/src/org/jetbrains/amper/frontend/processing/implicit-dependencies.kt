@@ -10,9 +10,8 @@ import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.MavenCoordinates
 import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.MavenDependencyBase
-import org.jetbrains.amper.frontend.ModulePart
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.frontend.RepositoriesModulePart
+import org.jetbrains.amper.frontend.ResolutionRepository
 import org.jetbrains.amper.frontend.ancestralPath
 import org.jetbrains.amper.frontend.aomBuilder.DefaultFragment
 import org.jetbrains.amper.frontend.aomBuilder.DefaultModule
@@ -25,8 +24,7 @@ import org.jetbrains.amper.frontend.api.isExplicitlySet
 import org.jetbrains.amper.frontend.schema.JUnitVersion
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
-import org.jetbrains.amper.frontend.schema.legacySerializationFormatNone
-import org.jetbrains.amper.frontend.toClassBasedSet
+import org.jetbrains.amper.frontend.schema.kotlin.plugins.legacySerializationFormatNone
 import org.jetbrains.amper.frontend.types.generated.*
 
 private fun kotlinDependencyOf(artifactId: String, version: TraceableString, dependencyTrace: Trace) = MavenDependency(
@@ -49,6 +47,11 @@ private fun kotlinxSerializationFormatDependency(format: String, version: Tracea
         coordinates = coords("org.jetbrains.kotlinx", "kotlinx-serialization-$format", version),
         trace = dependencyTrace,
     )
+
+private fun kotlinxDataFrameCoreDependency(version: TraceableString, dependencyTrace: Trace) = MavenDependency(
+    coordinates = coords("org.jetbrains.kotlinx", "dataframe-core", version),
+    trace = dependencyTrace,
+)
 
 private fun composeRuntimeDependency(composeVersion: TraceableString, dependencyTrace: Trace) = MavenDependency(
     coordinates = coords("org.jetbrains.compose.runtime", "runtime", composeVersion),
@@ -104,13 +107,10 @@ internal fun DefaultModule.addImplicitDependencies() {
         it.allExternalMavenDependencies().mapTo(hashSetOf()) { it.coordinates.groupAndArtifact }
     }.forEach { [fragment, deps] -> fragment.addImplicitDependencies(deps) }
 
-    parts = parts.map {
-        if (it is RepositoriesModulePart) {
-            it.withImplicitMavenRepositories(productType = this.type, fragments)
-        } else {
-            it
-        }
-    }.toClassBasedSet()
+    mavenResolveRepositories = mavenResolveRepositories + implicitMavenRepositories(
+        productType = type,
+        fragments = fragments,
+    )
 }
 
 private fun Fragment.addImplicitDependencies(
@@ -185,6 +185,17 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
             ))
         }
     }
+    if (settings.kotlin.dataframe.enabled) {
+        val dataframeVersion = settings.kotlin.dataframe.versionDelegate.asTraceableValue()
+        val dataframeDependencyTrace = TransformedValueTrace(
+            description = "because Kotlin DataFrame is enabled",
+            sourceValue = settings.kotlin.dataframe.enabledDelegate,
+        )
+        add(kotlinxDataFrameCoreDependency(
+            version = dataframeVersion,
+            dependencyTrace = dataframeDependencyTrace,
+        ))
+    }
     if (settings.kotlin.jsPlainObjects.enabled && setOf(Platform.JS) == platforms) {
         val jsPlainObjectsDependencyTrace = TransformedValueTrace(
             description = "because Kotlin JsPlainObjects is enabled",
@@ -194,6 +205,17 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
             artifactId = "kotlin-js-plain-objects",
             version = kotlinVersion,
             dependencyTrace = jsPlainObjectsDependencyTrace,
+        ))
+    }
+    if (settings.kotlin.powerAssert.enabled) {
+        val powerAssertDependencyTrace = TransformedValueTrace(
+            description = "because PowerAssert is enabled",
+            sourceValue = settings.kotlin.powerAssert.enabledDelegate,
+        )
+        add(kotlinDependencyOf(
+            artifactId = "kotlin-power-assert-runtime",
+            version = kotlinVersion,
+            dependencyTrace = powerAssertDependencyTrace,
         ))
     }
     if (settings.android.parcelize.enabled && setOf(Platform.JVM, Platform.ANDROID).containsAll(platforms)) {
@@ -219,10 +241,8 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
         )
         add(composeRuntimeDependency(composeVersion, dependencyTrace = composeDependencyTrace))
 
-        // Have to add dependency because generated code depends on it
-        if (settings.compose.resources.exposedAccessors || module.fragments.any { it.hasAnyComposeResources }) {
-            add(composeResourcesDependency(composeVersion, dependencyTrace = composeDependencyTrace))
-        }
+        // Compose resources dependency is always added when compose is enabled.
+        add(composeResourcesDependency(composeVersion, dependencyTrace = composeDependencyTrace))
     }
 
     if (settings.kotlin.rpc.enabled) {
@@ -313,35 +333,40 @@ private fun Platform.supportsJvmTestFrameworks() = this == Platform.JVM || this 
 private val MavenCoordinates.groupAndArtifact: String
     get() = "${groupId}:${artifactId}"
 
-private fun RepositoriesModulePart.withImplicitMavenRepositories(productType: ProductType, fragments: List<Fragment>): ModulePart<*> {
-    val repositories = buildList {
-        addAll(mavenRepositories)
+private fun implicitMavenRepositories(
+    productType: ProductType,
+    fragments: List<Fragment>,
+): List<ResolutionRepository> {
+    return buildList {
         val isHotReloadRuntimeApiPresent = fragments
             .flatMap { it.externalDependencies }
             .filterIsInstance<MavenDependency>()
             .any { it.coordinates.groupAndArtifact == "org.jetbrains.compose.hot-reload:hot-reload-runtime-api" }
         if (isHotReloadRuntimeApiPresent) {
-            add(RepositoriesModulePart.Repository(
-                id = "amper-hot-reload-dev",
-                url = "https://packages.jetbrains.team/maven/p/amper/compose-hot-reload",
-            ))
+            add(
+                ResolutionRepository(
+                    id = "amper-hot-reload-dev",
+                    url = "https://packages.jetbrains.team/maven/p/amper/compose-hot-reload",
+                )
+            )
         }
 
         if (productType == ProductType.JVM_AMPER_PLUGIN) {
             if (AmperBuild.isSNAPSHOT) {
-                add(RepositoriesModulePart.Repository(
-                    id = "maven-local-resolve",
-                    url = SpecialMavenLocalUrl,
-                ))
+                add(
+                    ResolutionRepository(
+                        id = "maven-local-resolve",
+                        url = SpecialMavenLocalUrl,
+                    )
+                )
             } else {
-                add(RepositoriesModulePart.Repository(
-                    id = "amper-maven",
-                    url = "https://packages.jetbrains.team/maven/p/amper/amper",
-                ))
+                add(
+                    ResolutionRepository(
+                        id = "amper-maven",
+                        url = "https://packages.jetbrains.team/maven/p/amper/amper",
+                    )
+                )
             }
         }
     }
-    return RepositoriesModulePart(
-        mavenRepositories = repositories,
-    )
 }

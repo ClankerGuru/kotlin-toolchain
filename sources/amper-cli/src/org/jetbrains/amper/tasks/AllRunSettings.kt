@@ -1,9 +1,10 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.tasks
 
+import kotlinx.coroutines.Deferred
 import org.jetbrains.amper.test.TestFilter
 import java.nio.file.Path
 import kotlin.io.path.Path
@@ -24,18 +25,10 @@ sealed interface DesktopRunSettings : RunSettings {
     val programArgs: List<String>
 
     /**
-     * The explicitly specified working directory to use when running the user's application, or null if not specified.
-     *
-     * @see workingDir
+     * The working directory to use when running the user's application.
      */
-    val explicitWorkingDir: Path?
+    val workingDir: Path
 }
-
-/**
- * The working directory to use when running the user's application.
- */
-val DesktopRunSettings.workingDir: Path
-    get() = explicitWorkingDir ?: Path(System.getProperty("user.dir"))
 
 /**
  * Settings for mobile application runs (in a device or emulator, not on the host).
@@ -103,11 +96,27 @@ sealed interface JvmMainRunSettings : JvmRunSettings, DesktopRunSettings {
     val userJvmMainClass: String?
 
     /**
-     * Indicates that the app must be run in a special mode where code is hot-swappable. It is Compose Hot Reload
-     * specific for now
+     * Settings for Compose Hot Reload.
+     * `null` if disabled/not-applicable.
+     * WARNING: classes recompilation requests for hot reload may not have this filled-in.
      */
-    val composeHotReloadMode: Boolean
+    val composeHotReloadSettings: ComposeHotReloadSettings?
 }
+
+/**
+ * Whether the Compose Hot Reload is enabled and has to be used for this run.
+ *
+ * WARNING: classes recompilation requests for hot reload may not have this enabled.
+ */
+val JvmMainRunSettings.composeHotReloadMode: Boolean
+    get() = composeHotReloadSettings != null
+
+data class ComposeHotReloadSettings(
+    /**
+     * Orchestration server port to pass to the app under the hot reload.
+     */
+    val orchestrationPort: Deferred<Int>,
+)
 
 /**
  * Settings for JVM test runs.
@@ -129,6 +138,12 @@ sealed interface NativeDesktopRunSettings : NativeRunSettings, DesktopRunSetting
  */
 sealed interface NativeTestRunSettings : NativeRunSettings, TestRunSettings
 
+sealed interface WebRunSettings : RunSettings {
+    val port: Int?
+
+    val openBrowser: Boolean
+}
+
 /**
  * Settings that are passed from the command line to user-visible processes that Amper runs, such as tests or the
  * user's applications.
@@ -138,11 +153,18 @@ sealed interface NativeTestRunSettings : NativeRunSettings, TestRunSettings
  */
 data class AllRunSettings(
     override val programArgs: List<String> = emptyList(),
-    override val explicitWorkingDir: Path? = null,
+    override val workingDir: Path = Path("."),
     override val testFilters: List<TestFilter> = emptyList(),
     override val testResultsFormat: TestResultsFormat = TestResultsFormat.Pretty,
     override val userJvmArgs: List<String> = emptyList(),
     override val userJvmMainClass: String? = null,
     override val deviceId: String? = null,
-    override val composeHotReloadMode: Boolean = false,
-) : JvmMainRunSettings, NativeDesktopRunSettings, MobileRunSettings, JvmTestRunSettings, NativeTestRunSettings
+    override val composeHotReloadSettings: ComposeHotReloadSettings? = null,
+    override val port: Int? = null,
+    override val openBrowser: Boolean = true,
+) : JvmMainRunSettings,
+    NativeDesktopRunSettings,
+    MobileRunSettings,
+    JvmTestRunSettings,
+    NativeTestRunSettings,
+    WebRunSettings

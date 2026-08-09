@@ -15,15 +15,14 @@ import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.processes.PrintToTerminalProcessOutputListener
 import org.jetbrains.amper.processes.ProcessInput
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.NativeDesktopRunSettings
 import org.jetbrains.amper.tasks.TaskResult
-import org.jetbrains.amper.tasks.workingDir
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.BuildType
-import org.slf4j.LoggerFactory
 import kotlin.io.path.pathString
 
 class NativeRunTask(
@@ -40,7 +39,8 @@ class NativeRunTask(
         require(platform.isDescendantOf(Platform.NATIVE))
     }
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val compileTaskResult = dependenciesResult.filterIsInstance<NativeLinkTask.Result>().singleOrNull()
             ?: error("Could not find a single compile task in dependencies of $taskName")
 
@@ -51,24 +51,19 @@ class NativeRunTask(
             .setAttribute("executable", executable.pathString)
             .setListAttribute("args", programArgs)
             .use { span ->
-                val result = processRunner.runProcessAndGetOutput(
+                val result = processRunner.runProcess(
                     workingDir = runSettings.workingDir,
                     command = listOf(executable.pathString) + programArgs,
                     span = span,
-                    outputListener = PrintToTerminalProcessOutputListener(terminal),
+                    outputMode = ProcessOutputMode.Inherit, // safe because the progress widget is hidden for run tasks
                     input = ProcessInput.Inherit,
                 )
 
-                val message = "Process exited with exit code ${result.exitCode}"
                 if (result.exitCode != 0) {
-                    userReadableError(message, exitCode = result.exitCode)
-                } else {
-                    logger.info(message)
+                    userReadableError("Process failed with exit code ${result.exitCode}", exitCode = result.exitCode)
                 }
 
                 EmptyTaskResult
             }
     }
-
-    private val logger = LoggerFactory.getLogger(javaClass)
 }

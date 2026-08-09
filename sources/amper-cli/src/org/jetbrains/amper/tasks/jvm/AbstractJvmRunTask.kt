@@ -6,8 +6,8 @@ package org.jetbrains.amper.tasks.jvm
 
 import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.engine.RunTask
@@ -21,15 +21,14 @@ import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getEffectiveJvmMainClass
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.PrintToTerminalProcessOutputListener
 import org.jetbrains.amper.processes.ProcessInput
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.JvmMainRunSettings
 import org.jetbrains.amper.tasks.TaskResult
-import org.jetbrains.amper.tasks.workingDir
-import org.slf4j.LoggerFactory
 import java.nio.file.Path
 
 abstract class AbstractJvmRunTask(
@@ -47,11 +46,10 @@ abstract class AbstractJvmRunTask(
     override val platform = Platform.JVM
     protected val fragments = module.fragments.filter { !it.isTest && it.platforms.contains(Platform.JVM) }
 
-    protected val logger = LoggerFactory.getLogger(javaClass)
-
     protected open fun getEnvironment(dependenciesResult: List<TaskResult>): Map<String, String> = emptyMap()
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val result = processRunner.runJava(
             jdk = getJdk(),
             workingDir = runSettings.workingDir,
@@ -61,22 +59,21 @@ abstract class AbstractJvmRunTask(
             argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
             jvmArgs = getJvmArgs(dependenciesResult),
             environment = getEnvironment(dependenciesResult),
-            outputListener = PrintToTerminalProcessOutputListener(terminal),
+            outputMode = ProcessOutputMode.Inherit, // safe because the progress widget is hidden for run tasks
             input = ProcessInput.Inherit,
         )
 
-        val message = "Process exited with exit code ${result.exitCode}"
         if (result.exitCode != 0) {
-            userReadableError(message, exitCode = result.exitCode)
-        } else {
-            logger.info(message)
+            userReadableError("Process failed with exit code ${result.exitCode}", exitCode = result.exitCode)
         }
 
         return EmptyTaskResult
     }
 
+    context(_: ProblemReporter)
     protected open suspend fun getJdk(): Jdk = jdkProvider.getJdkOrUserError(module.jdkSettings)
 
+    context(_: ProblemReporter)
     protected open suspend fun getJvmArgs(dependenciesResult: List<TaskResult>): List<String> = buildList {
         if (fragments.any { it.settings.ktor.enabled }) {
             add("-Dio.ktor.development=true")
@@ -85,6 +82,7 @@ abstract class AbstractJvmRunTask(
         addAll(runSettings.userJvmArgs)
     }
 
+    context(_: ProblemReporter)
     protected open suspend fun getClasspath(dependenciesResult: List<TaskResult>): List<Path> {
         val runtimeClasspathTask = dependenciesResult.filterIsInstance<JvmRuntimeClasspathTask.Result>().singleOrNull()
             ?: error("Could not find a single ${JvmRuntimeClasspathTask.Result::class.simpleName} in dependencies of ${taskName.id.value}")

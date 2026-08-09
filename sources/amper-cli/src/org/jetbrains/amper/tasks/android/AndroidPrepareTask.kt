@@ -5,8 +5,8 @@
 package org.jetbrains.amper.tasks.android
 
 import org.jetbrains.amper.android.AndroidBuildRequest
-import org.jetbrains.amper.cli.AmperBuildLogsRoot
-import org.jetbrains.amper.cli.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperBuildLogsRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
@@ -26,7 +26,7 @@ class AndroidPrepareTask(
     buildType: BuildType,
     incrementalCache: IncrementalCache,
     androidSdkPath: Path,
-    fragments: List<Fragment>,
+    private val fragments: List<Fragment>,
     projectRoot: AmperProjectRoot,
     taskOutputRoot: TaskOutputRoot,
     buildLogsRoot: AmperBuildLogsRoot,
@@ -45,6 +45,9 @@ class AndroidPrepareTask(
 ) {
     override val phase: AndroidBuildRequest.Phase
         get() = AndroidBuildRequest.Phase.Prepare
+
+    override val additionalInputFiles: List<Path>
+        get() = fragments.mapNotNull { it.sourceAndroidConventionPaths?.resourcesPath }.distinct()
 
     override fun outputFilterPredicate(path: Path): Boolean = path.extension == "jar"
     override fun result(artifacts: List<Path>): TaskResult = Result(compileClasspath = artifacts)

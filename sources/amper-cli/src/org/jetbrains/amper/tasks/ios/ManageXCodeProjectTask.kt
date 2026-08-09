@@ -21,7 +21,7 @@ import com.jetbrains.cidr.xcode.util.XcodeUserDataHolder
 import fleet.com.intellij.openapi.util.UserDataHolderEx
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.Span
-import org.jetbrains.amper.cli.CliContext
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.engine.Task
@@ -60,7 +60,8 @@ class ManageXCodeProjectTask(
         require(module.type == ProductType.IOS_APP) { "Wrong module type: ${module.type}" }
     }
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         initializeXcodeComponentManager()
         val baseDir = module.source.moduleDir
         val projectDir = baseDir / XCODE_PROJECT_DIR_NAME
@@ -108,8 +109,10 @@ class ManageXCodeProjectTask(
         val manipulator = pbxProjectFile.manipulator
         val [target, amperPhase] = manipulator.allTargets.mapNotNull { target ->
             target.buildPhases.find { phase ->
-                phase.type == PBXBuildPhase.Type.SHELL_SCRIPT &&
-                        AMPER_PHASE_MAGIC in (phase["shellScript"] as? String).orEmpty()
+                phase.scriptText()?.let { scriptText ->
+                    AMPER_PHASE_MAGIC_OLD in scriptText ||
+                            AMPER_PHASE_MAGIC in scriptText
+                } ?: false
             }?.let { amperPhase -> target to amperPhase }
         }.singleOrNull() ?: run {
             // TODO: Provide a way for the user to "fix" the corrupted project?
@@ -222,7 +225,7 @@ class ManageXCodeProjectTask(
             this[BuildSettingNames.FRAMEWORK_SEARCH_PATHS] =
                 "$(inherited) $(TARGET_BUILD_DIR)/${IosConventions.FRAMEWORKS_DIR_NAME}"
             // TODO: Move to the XConfig. For now generated a single time and is not managed anymore.
-            this[KOTLIN_CLI_WRAPPER_PATH_CONF] = CliContext.wrapperScriptPath.relativeTo(baseDir).let {
+            this[KOTLIN_CLI_WRAPPER_PATH_CONF] = ProjectCliContext.wrapperScriptPath.relativeTo(baseDir).let {
                 if (it.parent == null) Path(".") / it else it
             }.pathString
 
@@ -323,6 +326,10 @@ class ManageXCodeProjectTask(
     ).joinToString(".")
 
     private fun isAmperPhaseValid(buildPhase: PBXBuildPhase): Boolean {
+        val text = buildPhase.scriptText()
+        if (text == null || AMPER_PHASE_MAGIC !in text) {
+            return false
+        }
         return managedAmperPhaseAttributes()
             .all { (key, value) ->
                 val actualValue = buildPhase[key]
@@ -335,12 +342,12 @@ class ManageXCodeProjectTask(
 
     private fun managedAmperPhaseAttributes(): Map<String?, Any> {
         return mapOf(
-            "name" to "Build Kotlin with Amper",
+            "name" to "Build Kotlin",
             "shellPath" to "/bin/sh",
-            "shellScript" to """
-                |# $AMPER_PHASE_MAGIC
+            "shellScript" to $$"""
+                |# $$AMPER_PHASE_MAGIC
                 |# This script is managed by the Kotlin Toolchain, do not edit manually!
-                |"${'$'}{$KOTLIN_CLI_WRAPPER_PATH_CONF}" tool xcode-integration
+                |"${$$KOTLIN_CLI_WRAPPER_PATH_CONF}" tool xcode-integration
                 |
             """.trimMargin(),
             "alwaysOutOfDate" to "1", // TODO: Maybe track inputs/outputs properly if that's possible
@@ -377,7 +384,8 @@ class ManageXCodeProjectTask(
 
         private const val KOTLIN_CLI_WRAPPER_PATH_CONF = "KOTLIN_CLI_WRAPPER_PATH"
 
-        private const val AMPER_PHASE_MAGIC = "!AMPER KMP INTEGRATION STEP!"
+        private const val AMPER_PHASE_MAGIC_OLD = "!AMPER KMP INTEGRATION STEP!"
+        private const val AMPER_PHASE_MAGIC = "!KOTLIN INTEGRATION STEP!"
 
         private val UpdatedAttribute = AttributeKey.booleanKey("updated")
     }

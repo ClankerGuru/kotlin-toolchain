@@ -19,6 +19,8 @@ import org.jetbrains.amper.frontend.LocalModuleDependency
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.ModulePart
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.PublicationRepository
+import org.jetbrains.amper.frontend.ResolutionRepository
 import org.jetbrains.amper.frontend.VersionCatalog
 import org.jetbrains.amper.frontend.api.Trace
 import org.jetbrains.amper.frontend.classBasedSet
@@ -37,7 +39,13 @@ data class DefaultModel(
     override val modules: List<AmperModule>,
     override val unreadableModuleFiles: Set<VirtualFile>,
     override val amperPlugins: List<AmperPlugin>,
-) : Model
+) : Model {
+    private val moduleByName by lazy {
+        modules.associateBy { it.userReadableName }
+    }
+
+    override fun getModuleByNameOrNull(name: String): AmperModule? = moduleByName[name]
+}
 
 internal open class DefaultModule(
     override val userReadableName: @NlsSafe String,
@@ -45,7 +53,10 @@ internal open class DefaultModule(
     override val aliases: Map<@NlsSafe String, Set<Platform>>,
     override val usedCatalog: VersionCatalog,
     override val usedTemplates: List<VirtualFile>,
-    override var parts: ClassBasedSet<ModulePart<*>> = classBasedSet(),
+    override var mavenResolveRepositories: List<ResolutionRepository>,
+    override val mavenPublishRepositories: List<PublicationRepository>,
+    @Deprecated("Old mechanism. Use normal Kotlin API to expose things in the model")
+    override val parts: ClassBasedSet<ModulePart<*>> = classBasedSet(),
     override val commonModuleNode: Module,
 ) : AmperModule {
     override var mavenPluginSettings = MavenPluginSettings()

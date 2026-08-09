@@ -7,12 +7,11 @@ package org.jetbrains.amper.tasks.jvm
 import com.github.ajalt.mordant.terminal.Terminal
 import org.apache.maven.artifact.versioning.ComparableVersion
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.core.downloader.Downloader
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.dependency.resolution.MavenRepository
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -24,8 +23,9 @@ import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.PrintToTerminalProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.JvmTestRunSettings
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -36,6 +36,8 @@ import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.test.FilterMode
+import org.jetbrains.amper.test.PrettyRenderer
+import org.jetbrains.amper.test.TeamCityRenderer
 import org.jetbrains.amper.test.TestFilter
 import org.jetbrains.amper.test.wildcardsToRegex
 import org.jetbrains.amper.util.BuildType
@@ -77,7 +79,8 @@ class JvmTestTask(
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val jvmTestSettings = module.leafFragments.single { it.platform == platform && it.isTest }.settings.jvm.test
         // https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/1.10.1/junit-platform-console-standalone-1.10.1.jar
         val junitConsoleUrl = Downloader.getUriForMavenArtifact(
@@ -109,10 +112,10 @@ class JvmTestTask(
 
         val jdk = jdkProvider.getJdkOrUserError(module.testJdkSettings)
 
-        cleanDirectory(taskOutputRoot.path)
+        taskOutputRoot.path.clean()
 
         val reportsDir = buildOutputRoot.path / "reports" / module.userReadableName / platform.schemaValue
-        cleanDirectory(reportsDir)
+        reportsDir.clean()
 
         val junitArgs = buildList {
             add("--disable-banner")
@@ -130,25 +133,14 @@ class JvmTestTask(
                     add("--scan-class-path=${classesOutputRoot}")
                 }
             }
-            add("--details=summary") // disable default console tree output, just print the summary
+            when (runSettings.testResultsFormat) {
+                TestResultsFormat.Pretty -> add("--details=summary") // disable default console tree output, just print the summary
+                TestResultsFormat.TeamCity -> add("--details=none") // TeamCity UI is the way to get the summary
+            }
         }
 
         val jvmArgs = buildList {
             add("-ea")
-
-            if (runSettings.testResultsFormat == TestResultsFormat.Pretty) {
-                add("-Dorg.jetbrains.amper.junit.listener.console.enabled=true")
-                // We don't use inherited IO when starting the test launcher process, so the Mordant Terminal library
-                // inside the test launcher cannot detect the supported features of the current console.
-                // This is why we currently just "transfer" the detected features via CLI arguments.
-                // Using ProcessBuilder.inheritIO() would make any auto-detection in the test launcher work, but then the
-                // test launcher output doesn't mix well with our task progress renderer.
-                add("-Dorg.jetbrains.amper.junit.listener.console.ansiLevel=${terminal.terminalInfo.ansiLevel}")
-                add("-Dorg.jetbrains.amper.junit.listener.console.ansiHyperlinks=${terminal.terminalInfo.ansiHyperLinks}")
-            }
-            if (runSettings.testResultsFormat == TestResultsFormat.TeamCity) {
-                add("-Dorg.jetbrains.amper.junit.listener.teamcity.enabled=true")
-            }
 
             // The JUnit Vintage engine (used to run JUnit 4 tests) is deprecated since JUnit Platform 6.0.0.
             // The built-in warning about this inside the JUnit Platform is not user-friendly (it talks about the JUnit
@@ -157,6 +149,11 @@ class JvmTestTask(
             if (ComparableVersion(jvmTestSettings.junitPlatformVersion) >= FirstJUnitPlatformVersionWithDeprecatedVintageEngine) {
                 add("-Djunit.vintage.discovery.issue.reporting.enabled=false")
             }
+            // TODO: Can be removed when the minimal JDK version is raised to 18+ where it became the default.
+            //  We have to set encoding to UTF-8 because ProcessOutputListener gets lines from bytes interpreted as UTF-8.
+            add("-Dfile.encoding=UTF-8")
+            add("-Dstdout.encoding=UTF-8")
+            add("-Dstderr.encoding=UTF-8")
 
             addAll(jvmTestSettings.systemProperties.map { [k, v] -> "-D${k.value}=${v.value}" })
             addAll(jvmTestSettings.freeJvmArgs)
@@ -177,7 +174,11 @@ class JvmTestTask(
         // some cases it is harmful. It is loaded in a separate class loader that is closed at the end of the tests,
         // but before the test JVM shuts down. If the user code uses shutdown hooks (e.g., in testcontainers), they
         // would not be able to load user classes anymore because of this.
-        val testJvmClasspath = listOf(junitConsole) + amperJUnitListenersJars + userTestRuntimeClasspath
+        val testJvmClasspath = buildList {
+            add(junitConsole)
+            addAll(amperJUnitListenersJars)
+            addAll(userTestRuntimeClasspath)
+        }
 
         // TODO should be customizable?
         // There is no way of knowing what the working dir should be for generated/unresolved test modules,
@@ -207,10 +208,15 @@ class JvmTestTask(
                     argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
                     jvmArgs = finalJvmArgs,
                     environment = environment,
-                    outputListener = PrintToTerminalProcessOutputListener(terminal),
+                    outputMode = ProcessOutputMode.listen(StructuredJUnitProcessOutputListener(
+                        renderer = when (runSettings.testResultsFormat) {
+                            TestResultsFormat.Pretty -> PrettyRenderer(terminal)
+                            TestResultsFormat.TeamCity -> TeamCityRenderer(terminal)
+                        },
+                    )),
                 )
 
-                // TODO exit code from junit launcher should be carefully become some kind of exit code for entire Amper run
+                // TODO exit code from JUnit launcher should be carefully become some kind of exit code for entire Amper run
                 //  + one more interesting case: if we reported some failed tests to TeamCity, exit code of Amper should be 0,
                 //  since the build will be failed anyway and it'll just have one more useless build failure about exit code
                 if (result.exitCode != 0) {
@@ -230,7 +236,7 @@ class JvmTestTask(
             inputFiles = emptyList(),
         ) {
             val listenersDir = tempRoot.path.resolve("amper-junit-listeners").createDirectories()
-            cleanDirectory(listenersDir) // we don't want to keep old dependencies that were potentially removed
+            listenersDir.clean() // we don't want to keep old dependencies that were potentially removed
             val jarNames = classpathList.lines()
             jarNames.forEach { jarName ->
                 val jarResource = javaClass.getResourceAsStream("/junit-listeners/$jarName")
@@ -263,7 +269,7 @@ class JvmTestTask(
     private fun TestFilter.SpecificTestInclude.toJUnitSelectArgument(): String {
         // Note: using --select=nested-method:com.example.Enclosing/Nested.myTest as specified in the docs doesn't
         // work, but using the plain --select-method with a $ sign to separate the nested class works fine...
-        val nestedClassSuffix = if (nestedClassName != null) "\$$nestedClassName" else ""
+        val nestedClassSuffix = if (nestedClassName != null) "$$nestedClassName" else ""
         val paramsList = if (paramTypes != null) "(${paramTypes.joinToString(",")})" else ""
         return "--select-method=$suiteFqn$nestedClassSuffix#$testName$paramsList"
     }

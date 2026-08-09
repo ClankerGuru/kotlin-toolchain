@@ -5,7 +5,14 @@
 package org.jetbrains.amper.tasks.wasm
 
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.tasks.CommonTaskType
+import org.jetbrains.amper.tasks.LinkTaskType
 import org.jetbrains.amper.tasks.ProjectTasksBuilder
+import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.getTaskOutputPath
+import org.jetbrains.amper.tasks.TaskNameFactory
+import org.jetbrains.amper.tasks.getTaskName
+import org.jetbrains.amper.tasks.web.NpmInstallTask
+import org.jetbrains.amper.tasks.web.WebTaskType
 
 fun ProjectTasksBuilder.setupWasmJsTasks() {
     setupWasmTasks(
@@ -13,4 +20,78 @@ fun ProjectTasksBuilder.setupWasmJsTasks() {
         ::WasmJsCompileKlibTask,
         ::WasmJsLinkTask,
     )
+
+    allModules()
+        .alsoPlatforms(Platform.WASM_JS)
+        .alsoTests()
+        .withEach {
+            val npmInstallTaskName = WebTaskType.NpmInstall.getTaskName(module, platform, isTest)
+            tasks.registerTask(
+                task = NpmInstallTask(
+                    module = module,
+                    platform = platform,
+                    taskOutputPath = context.getTaskOutputPath(npmInstallTaskName),
+                    taskName = npmInstallTaskName,
+                    processRunner = context.processRunner,
+                    userCacheRoot = context.userCacheRoot,
+                    incrementalCache = context.incrementalCache,
+                ),
+                dependsOn = [
+                    CommonTaskType.Dependencies.getTaskName(module, platform, isTest),
+                ],
+            )
+        }
+
+    allModules()
+        .alsoPlatforms(Platform.WASM_JS)
+        .alsoBuildTypes()
+        .filterNot {
+            it.isTest
+        }
+        .filter { needsLinkedExecutable(it.module, isTest = false) }
+        .withEach {
+            val resolveDependenciesTaskName = CommonTaskType.Dependencies.getTaskName(module, platform, isTest)
+
+            val linkAppTaskName = LinkTaskType.getTaskName(module, platform, isTest, buildType)
+
+            val npmInstallTask = WebTaskType.NpmInstall.getTaskName(module, platform, isTest)
+
+            val buildAppTaskName = WasmJsTaskType.BuildWasmJsApp.getTaskName(module, platform, isTest, buildType)
+            tasks.registerTask(
+                task = WasmJsBuildTask(
+                    platform = platform,
+                    module = module,
+                    buildType = buildType,
+                    taskOutputPath = context.getTaskOutputPath(buildAppTaskName),
+                    taskName = buildAppTaskName,
+                    tempRoot = context.projectTempRoot,
+                    incrementalCache = context.incrementalCache,
+                ),
+                dependsOn = [
+                    linkAppTaskName,
+                    resolveDependenciesTaskName,
+                    npmInstallTask
+                ]
+            )
+
+            val runTaskName = WasmJsTaskType.RunWasmJsApp.getTaskName(module, platform, isTest = false, buildType)
+            tasks.registerTask(
+                task = BrowserRunTask(
+                    taskName = runTaskName,
+                    platform = platform,
+                    buildType = buildType,
+                    module = module,
+                    runSettings = runSettings,
+                ),
+                dependsOn = [buildAppTaskName]
+            )
+        }
+}
+
+internal enum class WasmJsTaskType(
+    override val internalName: String,
+    override val operationMoniker: String,
+) : TaskNameFactory.LeafPlatform {
+    BuildWasmJsApp("buildWasmJsApp", "building Wasm JS app"),
+    RunWasmJsApp("runWasmJsApp", "running Wasm JS app"),
 }

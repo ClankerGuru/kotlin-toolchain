@@ -5,8 +5,10 @@
 package org.jetbrains.amper.cli.test
 
 import org.jetbrains.amper.processes.ProcessInput
+import org.jetbrains.amper.processes.output.ProcessOutputListener
 import org.jetbrains.amper.processes.ProcessResult
-import org.jetbrains.amper.processes.runProcessAndCaptureOutput
+import org.jetbrains.amper.processes.output.ProcessOutputMode
+import org.jetbrains.amper.processes.runProcess
 import org.jetbrains.amper.test.AmperCliResult
 import org.jetbrains.amper.test.AmperCliWithWrapperTestBase
 import org.jetbrains.amper.test.Dirs
@@ -15,7 +17,6 @@ import org.jetbrains.amper.test.LocalAmperPublication
 import org.jetbrains.amper.test.TempDirExtension
 import org.jetbrains.amper.test.android.AndroidTools
 import org.jetbrains.amper.test.processes.TestReporterProcessOutputListener
-import org.jetbrains.amper.wrapper.AmperWrapperData
 import org.junit.jupiter.api.extension.RegisterExtension
 import java.nio.file.Path
 import java.util.*
@@ -23,6 +24,7 @@ import kotlin.io.path.absolutePathString
 import kotlin.io.path.copyToRecursively
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
+import kotlin.io.path.exists
 import kotlin.io.path.pathString
 
 abstract class AmperCliTestBase : AmperCliWithWrapperTestBase() {
@@ -90,25 +92,24 @@ abstract class AmperCliTestBase : AmperCliWithWrapperTestBase() {
         assertEmptyStdErr: Boolean = true,
         modifyProjectBeforeRun: (projectDir: Path) -> Unit = {},
         stdin: ProcessInput = ProcessInput.Empty,
+        outputListener: ProcessOutputListener = TestReporterProcessOutputListener("amper", testReporter),
         amperJvmArgs: List<String> = emptyList(),
         amperJavaHomeMode: JavaHomeMode = JavaHomeMode.ForceUnset,
         configureAndroidHome: Boolean = false,
         environment: Map<String, String> = emptyMap(),
         wrapperMode: WrapperMode = WrapperMode.Local,
+        buildOutputRoot: Path = tempRoot.resolve("build"),
     ): AmperCliResult {
         println("Running Kotlin CLI with '${args.toList()}' on $projectDir")
 
         modifyProjectBeforeRun(projectDir)
 
-        val buildOutputRoot = tempRoot.resolve("build")
-
         val kotlinWrapperPath = if (wrapperMode.isGlobal) {
             tempWrappersDir / scriptNameForCurrentOs
         } else {
-            // TODO AMPER-5342 Simplify this once external projects are migrated to kotlin(.bat)
-            // This is to handle the different possible wrappers in the project root (amper vs kotlin)
-            AmperWrapperData.parseFromProjectRoot(projectDir)?.path
-                ?: error("Using project-local wrapper mode, but the wrapper is missing in $projectDir")
+            (projectDir / scriptNameForCurrentOs).also {
+                check(it.exists()) { "Using project-local wrapper mode, but the wrapper is missing in $projectDir" }
+            }
         }
 
         val effectiveArgs = buildList {
@@ -137,6 +138,7 @@ abstract class AmperCliTestBase : AmperCliWithWrapperTestBase() {
             amperJvmArgs = amperJvmArgs,
             amperJavaHomeMode = amperJavaHomeMode,
             customAmperScriptPath = kotlinWrapperPath,
+            outputListener = outputListener,
         )
 
         testReporter.publishEntry("Kotlin CLI[${result.pid}] arguments", args.joinToString(" "))
@@ -153,30 +155,30 @@ abstract class AmperCliTestBase : AmperCliWithWrapperTestBase() {
     protected suspend fun runXcodebuild(
         vararg buildArgs: String,
         workingDir: Path = tempRoot,
-    ): ProcessResult {
-        return runProcessAndCaptureOutput(
-            workingDir = workingDir,
-            command = listOf(
-                "xcrun", "xcodebuild",
-                *buildArgs,
-                "build",
-            ),
-            environment = baseEnvironmentForWrapper(),
-            outputListener = TestReporterProcessOutputListener("xcodebuild", testReporter),
-        )
-    }
+    ): ProcessResult.WithOutputs = runProcess(
+        workingDir = workingDir,
+        command = listOf(
+            "xcrun", "xcodebuild",
+            *buildArgs,
+            "build",
+        ),
+        environment = baseEnvironmentForWrapper(),
+        outputMode = ProcessOutputMode.listenAndCapture(TestReporterProcessOutputListener("xcodebuild", testReporter)),
+    )
 
     protected enum class WrapperMode {
         /**
          * Call the local wrapper present in the project root.
          */
         Local,
+
         /**
          * Call a global wrapper (which is not in the project), and rely on version detection to use
          * the version of the wrapper that's in the project.
          * This is the normal behavior of the global wrapper.
          */
         Global,
+
         /**
          * Call a global wrapper (which is not in the project) in a special mode that makes it use its
          * own embedded version instead of detecting the version from the project-local wrapper.

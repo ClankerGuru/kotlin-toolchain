@@ -18,27 +18,31 @@ import org.jetbrains.amper.tasks.TaskResult
 import java.nio.file.Path
 import kotlin.io.path.div
 import kotlin.io.path.extension
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
+import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
 
 class TransformAarExternalDependenciesTask(
     override val taskName: TaskName,
     private val incrementalCache: IncrementalCache,
-    private val classpathExtractor: (ResolveExternalDependenciesTask.Result) -> List<Path> = { it.compileClasspath },
 ) : Task {
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
-        val resolvedAndroidCompileDependencies = dependenciesResult
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
+        val resolvedAndroidDependencies = dependenciesResult
             .filterIsInstance<ResolveExternalDependenciesTask.Result>()
-            .flatMap { classpathExtractor(it) }
+            .map { it.compileClasspath + it.runtimeClasspath }
+            .flatten()
 
         val executionResult = incrementalCache.execute(
             key = taskName.id.value,
             inputValues = emptyMap(),
-            inputFiles = resolvedAndroidCompileDependencies,
+            inputFiles = resolvedAndroidDependencies,
         ) {
-            if (resolvedAndroidCompileDependencies.isNotEmpty()) {
+            if (resolvedAndroidDependencies.isNotEmpty()) {
                 logger.info("Transforming AAR external dependencies...")
             }
-            val outputs = resolvedAndroidCompileDependencies.extractAars().map { it / "classes.jar" }
+            val outputs = resolvedAndroidDependencies.extractAars().flatMap(::extractedAarClasspathJars)
             IncrementalCache.ExecutionResult(outputs, emptyMap())
         }
         return Result(executionResult.outputFiles, executionResult.outputFiles)
@@ -48,6 +52,22 @@ class TransformAarExternalDependenciesTask(
         override val compileClasspath: List<Path>,
         override val runtimeClasspath: List<Path>,
     ) : TaskResult, ClasspathProvider
+}
+
+internal fun extractedAarClasspathJars(extractedAar: Path): List<Path> = buildList {
+    val classesJar = extractedAar / "classes.jar"
+    if (classesJar.isRegularFile()) {
+        add(classesJar)
+    }
+
+    val libsDirectory = extractedAar / "libs"
+    if (libsDirectory.isDirectory()) {
+        addAll(
+            libsDirectory.listDirectoryEntries()
+                .filter { it.isRegularFile() && it.extension == "jar" }
+                .sortedBy { it.fileName.toString() },
+        )
+    }
 }
 
 private suspend fun List<Path>.extractAars(): List<Path> = coroutineScope {

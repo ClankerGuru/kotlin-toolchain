@@ -5,4 +5,4 @@ settings:
     version: 2.4.0-RC
   jvm:
     jdk:
-      version: 26
+      version: 23

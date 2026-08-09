@@ -46,5 +46,6 @@ settings:
     enabled: true
     group: "amper.test.jvm-publish"
     version: "2.2"
-    name: artifactName
+    artifactId: artifactName
     publishSources: true
+    #{{ADDITIONAL_PUBLISHING_SETTINGS}}

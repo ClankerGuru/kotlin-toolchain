@@ -7,9 +7,12 @@ apply:
 
 test-dependencies:
   - //sources/amper-build-info
+  - //sources/amper-kotlin-native
   - //sources/amper-wrapper
   - //sources/core
   - //sources/frontend-api # for DefaultVersions
+  - //sources/frontend/schema
+  - //sources/libraries/gradle-module-metadata
   - //sources/libraries/system-info
   - //sources/libraries/telemetry
   - //sources/test-base
@@ -18,10 +21,11 @@ test-dependencies:
   - $libs.kotlinx.coroutines.test
   - $libs.maven.artifact # just for ComparableVersion
   - $libs.teamcity.serviceMessages # to parse service messages in tests
+  - $libs.compose.hot.reload.orchestration
+  - $libs.compose.hot.reload.core
   - com.android.tools.apkparser:apkanalyzer:31.2.0
   - com.android.tools.apkparser:binary-resources:31.2.0
   - org.smali:dexlib2:2.5.2 # todo: use apkanalyzer API to get rid of this dependency
-
 settings:
   jvm:
     test:
@@ -46,4 +50,3 @@ tasks:
       - :amper-android-gradle-plugin:publishJvmToMavenLocal
       - :amper-cli:uploadLocal@amper-distribution
       - :amper-extensibility-api:publishJvmToMavenLocal
-      - :amper-compose-hot-reload-recompiler-extension:publishJvmToMavenLocal

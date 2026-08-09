@@ -273,14 +273,34 @@ Read more in the [Testing](../user-guide/testing.md) section.
 |-------------------------------|-------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `applicationId: string`       | (set from `namespace`)  | The ID for the application on a device and in the Google Play Store. [Read more](https://developer.android.com/build/configure-app-module#set-namespace).                                                                     |
 | `namespace: string`           | `org.example.namespace` | A Kotlin or Java package name for the generated `R` and `BuildConfig` classes. [Read more](https://developer.android.com/build/configure-app-module#set-namespace).                                                           |
-| `compileSdk: int`             | 36                      | The API level to compile the code. The code can use only the Android APIs up to that API level. [Read more](https://developer.android.com/reference/tools/gradle-api/com/android/build/api/dsl/CommonExtension#compileSdk()). |
+| `compileSdk: int`             | 37                      | The API level to compile the code. The code can use only the Android APIs up to that API level. [Read more](https://developer.android.com/reference/tools/gradle-api/com/android/build/api/dsl/CommonExtension#compileSdk()). |
 | `targetSdk: int`              | (set from `compileSdk`) | The target API level for the application. [Read more](https://developer.android.com/guide/topics/manifest/uses-sdk-element.html).                                                                                             |
 | `minSdk: int`                 | 21                      | Minimum API level needed to run the application. [Read more](https://developer.android.com/guide/topics/manifest/uses-sdk-element.html).                                                                                      |
 | `maxSdk: int?`                | `null`                  | Maximum API level on which the application can run. [Read more](https://developer.android.com/guide/topics/manifest/uses-sdk-element.html).                                                                                   |
 | `signing: object`             |                         | Android signing settings. [Read more](https://developer.android.com/studio/publish/app-signing).                                                                                                                              |
 | `versionCode: int`            | 1                       | Version code. [Read more](https://developer.android.com/studio/publish/versioning).                                                                                                                                           |
 | `versionName: string`         | `unspecified`           | Version name. [Read more](https://developer.android.com/studio/publish/versioning).                                                                                                                                           |
+| `resourcePackaging: object`   | (empty)                 | Configure how duplicate Java resources from dependencies are packaged in an Android app. See [Resolving duplicate Java resources](../user-guide/product-types/android-app.md#resolving-duplicate-java-resources).                                                                            |
 | `parcelize: object \| string` | (disabled)              | Configure [Parcelize](https://developer.android.com/kotlin/parcelize).                                                                                                                                                        |
+
+#### `settings.android.resourcePackaging`
+
+`settings.android.resourcePackaging` configures how Java resources from dependencies are packaged in an Android app.
+Use it to resolve duplicate-resource failures from `MergeJavaResWorkAction`.
+
+| Attribute                 | Default | Description                                                                                      |
+|---------------------------|---------|--------------------------------------------------------------------------------------------------|
+| `excludes: string list`   | `[]`    | Glob patterns matching Java resources that should not be packaged in the APK.                    |
+| `merges: string list`     | `[]`    | Glob patterns matching Java resources whose contents should be concatenated into one APK entry. |
+| `pickFirsts: string list` | `[]`    | Glob patterns matching Java resources for which only the first occurrence should be packaged.   |
+
+```yaml title="Excluding a duplicated Java resource"
+settings:
+  android:
+    resourcePackaging:
+      excludes:
+        - META-INF/versions/9/OSGI-INF/MANIFEST.MF
+```
 
 #### `settings.android.parcelize`
 
@@ -326,7 +346,7 @@ framework. Read more about [Compose configuration](../user-guide/builtin-tech/co
 | Attribute              | Default  | Description                                                    |
 |------------------------|----------|----------------------------------------------------------------|
 | `enabled: boolean`     | `false`  | Enable Compose runtime, dependencies and the compiler plugins. |
-| `version: string`      | `1.10.3` | The Compose plugin version to use.                             |
+| `version: string`      | `1.11.1` | The Compose plugin version to use.                             |
 | `resources: object`    |          | Compose Resources settings.                                    |
 | `experimental: object` |          | Experimental Compose settings.                                 |
 
@@ -512,7 +532,7 @@ The `serialization` attribute is an object with the following properties:
 | Attribute          | Default                | Description                                                                                                                                                                           |
 |--------------------|------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `enabled: boolean` | `false`                | Enable the `@Serializable` annotation processing, and add the core serialization library. When enabled, a built-in catalog for kotlinx.serialization format dependencies is provided. |
-| `version: string`  | `1.10.0`               | The version to use for the core serialization library and the serialization formats.                                                                                                  |
+| `version: string`  | `1.11.0`               | The version to use for the core serialization library and the serialization formats.                                                                                                  |
 | `format: enum`     | `none` (only core lib) | A shortcut for `enabled: true` and adding the given serialization format dependency. For instance, `json` adds the JSON format in addition to enabling serialization.                 |
 
 You can also use a short form and directly specify `serialization: enabled` or `serialization: json`.
@@ -662,7 +682,7 @@ which allows processing Kotlin source code with custom processors (usually to ge
 
 | Attribute                               | Default | Description                                                                                                              |
 |-----------------------------------------|---------|--------------------------------------------------------------------------------------------------------------------------|
-| `version: string`                       | `2.3.6` | The version of KSP to use                                                                                                |  
+| `version: string`                       | `2.3.9` | The version of KSP to use                                                                                                |  
 | `processors: string list`               | `[]`    | The list of KSP processors to use. Each item can be a path to a local module, a catalog reference, or maven coordinates. |  
 | `processorOptions: map<string, string>` | `{}`    | Some options to pass to KSP processors. Refer to each processor documentation for details.                               |  
 

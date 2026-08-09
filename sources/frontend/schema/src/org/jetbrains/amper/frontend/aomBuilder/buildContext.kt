@@ -52,7 +52,9 @@ internal class ModuleBuildCtx(
                 source = AmperModuleFileSource(moduleFile.toNioPath()),
                 usedCatalog = catalog,
                 usedTemplates = moduleCtxModule.apply?.mapNotNull { readTemplateFromPath(it) }.orEmpty(),
-                parts = moduleCtxModule.convertModuleParts(),
+                parts = @Suppress("DEPRECATION") moduleCtxModule.convertModuleParts(),
+                mavenResolveRepositories = moduleCtxModule.readResolveRepositories(),
+                mavenPublishRepositories = moduleCtxModule.readPublishRepositories(),
                 commonModuleNode = moduleCtxModule,
             )
         }

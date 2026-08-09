@@ -8,6 +8,8 @@ import java.nio.file.Path
 
 /**
  * Designates the place where the cause of the problem is located.
+ *
+ * NOTE: Must implement `equals`/`hashCode` correctly.
  */
 sealed interface BuildProblemSource
 
@@ -24,7 +26,7 @@ data object GlobalBuildProblemSource : BuildProblemSource
  * @param groupingMessage a message to be displayed before listing the list of sources,
  *   e.g. `"See here:"` or `"Encountered in:"`
  */
-class MultipleLocationsBuildProblemSource(
+data class MultipleLocationsBuildProblemSource(
     val sources: List<FileBuildProblemSource>,
     val groupingMessage: String,
 ) : BuildProblemSource {
@@ -41,20 +43,22 @@ interface FileBuildProblemSource : BuildProblemSource {
     val file: Path
 }
 
-/**
- * Source, pointing to the whole Amper file.
- *
- * N.B. Use only when there is no way to pinpoint the cause of the problem inside the Amper files.
- */
-@NonIdealDiagnostic
-class WholeFileBuildProblemSource(override val file: Path) : FileBuildProblemSource
-
 interface FileWithRangesBuildProblemSource : FileBuildProblemSource {
 
     /**
      * Range of problematic code expressed in terms of character offsets inside the file.
-     * Depending on the client, it might choose [range] or [offsetRange] for displaying an error.
-     * The choice depends on what primitives does the client operate with.
      */
     val offsetRange: IntRange
+}
+
+/**
+ * A special kind of [FileWithRangesBuildProblemSource] that already has [lineColumnRange] available
+ * or can compute it in isolation in an optimized manner.
+ * There is no need to compute [lineColumnRange] externally based on [offsetRange].
+ */
+interface FileWithLineColumnProblemSource : FileWithRangesBuildProblemSource {
+    /**
+     * Precomputed line and column info that corresponds to the [offsetRange].
+     */
+    val lineColumnRange: LineAndColumnRange
 }

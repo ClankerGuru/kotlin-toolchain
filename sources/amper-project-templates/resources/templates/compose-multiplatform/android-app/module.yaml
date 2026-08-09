@@ -1,8 +1,8 @@
 product: android/app
 
 dependencies:
-  - //shared
-  - androidx.activity:activity-compose:1.7.2
+  - ../shared
+  - androidx.activity:activity-compose:1.13.0
 
 settings:
   compose: enabled

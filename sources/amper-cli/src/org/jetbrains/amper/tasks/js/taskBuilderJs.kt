@@ -8,10 +8,11 @@ import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.tasks.CommonTaskType
+import org.jetbrains.amper.tasks.LinkTaskType
 import org.jetbrains.amper.tasks.ProjectTasksBuilder
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.getTaskOutputPath
 import org.jetbrains.amper.tasks.getTaskName
-import org.jetbrains.amper.tasks.native.NativeTaskType
+import org.jetbrains.amper.util.BuildType
 
 fun ProjectTasksBuilder.setupJsTasks() {
 
@@ -44,13 +45,13 @@ fun ProjectTasksBuilder.setupJsTasks() {
             )
 
             if (needsLinkedExecutable(module, isTest)) {
-                val linkAppTaskName = NativeTaskType.Link.getTaskName(module, platform, isTest)
+                val linkAppTaskName = LinkTaskType.getTaskName(module, platform, isTest)
                 tasks.registerTask(
                     task = JsLinkTask(
                         module = module,
                         platform = platform,
                         userCacheRoot = context.userCacheRoot,
-                        taskOutputRoot = context.getTaskOutputPath(linkAppTaskName),
+                        buildOutputRoot = context.buildOutputRoot,
                         incrementalCache = context.incrementalCache,
                         taskName = linkAppTaskName,
                         tempRoot = context.projectTempRoot,
@@ -58,6 +59,7 @@ fun ProjectTasksBuilder.setupJsTasks() {
                         jdkProvider = context.jdkProvider,
                         compileKLibTaskId = compileKLibTaskName.id,
                         processRunner = context.processRunner,
+                        buildType = BuildType.Release,
                     ),
                     dependsOn = buildList {
                         add(compileKLibTaskName)
@@ -81,7 +83,7 @@ fun ProjectTasksBuilder.setupJsTasks() {
 
             if (needsLinkedExecutable(module, isTest)) {
                 tasks.registerDependency(
-                    NativeTaskType.Link.getTaskName(module, platform, isTest),
+                    LinkTaskType.getTaskName(module, platform, isTest),
                     CommonTaskType.Compile.getTaskName(dependsOn, platform, false)
                 )
             }

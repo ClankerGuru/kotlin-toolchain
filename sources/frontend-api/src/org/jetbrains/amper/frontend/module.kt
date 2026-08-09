@@ -11,13 +11,14 @@ import org.jetbrains.amper.frontend.plugins.AmperMavenPluginDescription
 import org.jetbrains.amper.frontend.plugins.CheckFromPlugin
 import org.jetbrains.amper.frontend.plugins.CustomCommandFromPlugin
 import org.jetbrains.amper.frontend.plugins.TaskFromPluginDescription
+import org.jetbrains.amper.frontend.schema.InternalSettings
 import org.jetbrains.amper.frontend.schema.JdkSettings
 import org.jetbrains.amper.frontend.schema.MavenPluginSettings
 import org.jetbrains.amper.frontend.schema.Module
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.PublishingSettings
-import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
 import java.nio.file.Path
+import kotlin.io.path.div
 
 data class AmperModuleFileSource(val buildFile: Path) {
     /**
@@ -28,21 +29,6 @@ data class AmperModuleFileSource(val buildFile: Path) {
 }
 
 sealed interface ModulePart<SelfT>
-
-data class RepositoriesModulePart(
-    val mavenRepositories: List<Repository>
-) : ModulePart<RepositoriesModulePart> {
-    data class Repository(
-        val id: String,
-        val url: String,
-        val publish: Boolean = false,
-        val resolve: Boolean = true,
-        val userName: String? = null,
-        val password: String? = null,
-    ) {
-        val isMavenLocal = url == SpecialMavenLocalUrl
-    }
-}
 
 data class ModuleTasksPart(
     val settings: Map<String, TaskSettings>,
@@ -116,6 +102,7 @@ interface AmperModule {
 
     val artifacts: List<Artifact>
 
+    @Deprecated("Old mechanism. Use normal Kotlin API to expose things in the model")
     val parts: ClassBasedSet<ModulePart<*>>
 
     @UsedInIdePlugin
@@ -123,7 +110,11 @@ interface AmperModule {
 
     @UsedInIdePlugin
     val usedTemplates: List<VirtualFile>
-    
+
+    val mavenResolveRepositories: List<ResolutionRepository>
+
+    val mavenPublishRepositories: List<PublicationRepository>
+
     val leafFragments get() = fragments.filterIsInstance<LeafFragment>()
 
     val leafPlatforms: Set<Platform> get() = leafFragments.map { it.platform }.toSet()
@@ -151,14 +142,66 @@ interface AmperModule {
 }
 
 /**
+ * All the commonized cinterop libraries for the module.
+ * The layout is dictated by the commonizer tool:
+ * ```
+ * "dir"/
+ *   - "(platform1; platform2)"
+ *     - "foo"/ **
+ *     - "bar"/ **
+ *   - "(platform1; platform2; platform3)"
+ *     - "foo"/ **
+ *   - "(platform4; platform5)"
+ *     - "baz"/ **
+ * ```
+ * Use the `asCommonizerTarget` API to get subdirectory names for the platform sets.
+ */
+fun AmperModule.commonizedCinteropLibrariesRoot(buildOutputRoot: Path): Path =
+    buildOutputRoot / "commonized" / userReadableName
+
+/**
  * Returns all fragments in this module that target at least the given set of [platforms].
  * If [isTest] is false, only production fragments are returned, otherwise - only test fragments are returned.
+ *
+ * When collecting dependencies, note that there is also [fragmentsToDependOnFromOtherModuleFragmentWith] with slightly
+ * different semantics.
  */
-fun AmperModule.fragmentsTargeting(platforms: Set<Platform>, isTest: Boolean = false): List<Fragment> =
-    fragments.filter { isTest == it.isTest && it.platforms.containsAll(platforms) }
+fun AmperModule.fragmentsTargeting(platforms: Set<Platform>, isTest: Boolean = false): List<Fragment> {
+    return fragments.filter { isTest == it.isTest && it.platforms.containsAll(platforms) }
+}
 
+/**
+ * Returns all fragments in this module that target at least the given [platform].
+ * If [isTest] is false, only production fragments are returned, otherwise - only test fragments are returned.
+ *
+ * When collecting dependencies, note that there is also [fragmentsToDependOnFromOtherModuleFragmentWith] with slightly
+ * different semantics.
+ */
 fun AmperModule.fragmentsTargeting(platform: Platform, isTest: Boolean = false): List<Fragment> =
     fragmentsTargeting(setOf(platform), isTest)
+
+/**
+ * Returns all fragments in this module that should be consumed when __depending__ on it from a fragment 
+ * from a __different module__ with the given [platforms].
+ *
+ * This might look similar to [fragmentsTargeting] but has few differences:
+ * - Only non-test fragments are resolved as we don't allow depending on test fragments in any way
+ *   (for test fixtures see AMPER-5066).
+ * - It has a fallback for Android scenario to JVM, when [this module][this] doesn't have support for it.
+ *   This aligns with how the dependency resolution works for Maven dependencies.
+ */
+fun AmperModule.fragmentsToDependOnFromOtherModuleFragmentWith(platforms: Set<Platform>): List<Fragment> {
+    val alignedPlatforms = if (
+        Platform.ANDROID in platforms && Platform.ANDROID !in leafPlatforms && Platform.JVM in leafPlatforms
+    ) {
+        // If we want to find fragments targeting Android, but the module doesn't support it, then (and only then) we can fall back to JVM
+        platforms - Platform.ANDROID + Platform.JVM
+    } else {
+        platforms
+    }
+
+    return fragments.filter { !it.isTest && it.platforms.containsAll(alignedPlatforms) }
+}
 
 /**
  * Returns the publishing settings for this module (which are platform-agnostic).
@@ -197,3 +240,15 @@ val AmperModule.jdkSettings: JdkSettings get() = fragments.first { !it.isTest }.
  */
 // We don't have to go through all fragments, the JdkSettings are platform-agnostic.
 val AmperModule.testJdkSettings: JdkSettings get() = fragments.first { it.isTest }.settings.jvm.jdk
+
+/**
+ * Returns the internal settings for this module's production code.
+ */
+// We don't have to go through all fragments, the JdkSettings are platform-agnostic.
+val AmperModule.internalSettings: InternalSettings get() = fragments.first { !it.isTest }.settings.internal
+
+/**
+ * Returns the internal settings for this module's test code.
+ */
+// We don't have to go through all fragments, the JdkSettings are platform-agnostic.
+val AmperModule.testInternalSettings: InternalSettings get() = fragments.first { !it.isTest }.settings.internal

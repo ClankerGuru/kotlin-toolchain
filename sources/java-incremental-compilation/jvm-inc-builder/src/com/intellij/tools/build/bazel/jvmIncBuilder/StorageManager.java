@@ -1,10 +1,11 @@
 // Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 package com.intellij.tools.build.bazel.jvmIncBuilder;
 
-import com.intellij.tools.build.bazel.amper.StorageManagerFileOpenOption;
 import com.intellij.tools.build.bazel.jvmIncBuilder.impl.AmperZipOutputBuilderWithClasses;
+import com.intellij.tools.build.bazel.amper.StorageManagerFileOpenOption;
 import com.intellij.tools.build.bazel.jvmIncBuilder.impl.CompositeZipOutputBuilder;
 import com.intellij.tools.build.bazel.jvmIncBuilder.impl.Utils;
+import com.intellij.tools.build.bazel.jvmIncBuilder.impl.ZipEntryIterator;
 import com.intellij.tools.build.bazel.jvmIncBuilder.impl.ZipOutputBuilderImpl;
 import com.intellij.tools.build.bazel.jvmIncBuilder.impl.graph.PersistentMVStoreMapletFactory;
 import com.intellij.tools.build.bazel.jvmIncBuilder.instrumentation.InstrumentationClassFinder;
@@ -15,16 +16,36 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.jps.dependency.DependencyGraph;
 import org.jetbrains.jps.dependency.GraphConfiguration;
 import org.jetbrains.jps.dependency.impl.DependencyGraphImpl;
+import org.jetbrains.jps.dependency.kotlin.KotlinSubclassesIndex;
+import org.jetbrains.jps.dependency.kotlin.LookupsIndex;
 
-import java.io.*;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.nio.file.*;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
-import static org.jetbrains.jps.util.Iterators.*;
+import static org.jetbrains.jps.util.Iterators.collect;
+import static org.jetbrains.jps.util.Iterators.filter;
+import static org.jetbrains.jps.util.Iterators.flat;
+import static org.jetbrains.jps.util.Iterators.map;
 
 public class StorageManager implements CloseableExt {
   private final BuildContext myContext;
@@ -33,6 +54,7 @@ public class StorageManager implements CloseableExt {
   private ZipOutputBuilderImpl myAbiOutputBuilder;
   private CompositeZipOutputBuilder myComposite;
   private InstrumentationClassFinder myInstrumentationClassFinder;
+  private boolean isKotlinCriDataGenerationEnabled;
 
   private final MVStore myDataSwapStore;
 
@@ -44,28 +66,39 @@ public class StorageManager implements CloseableExt {
       .cacheSize(8)
       .open();
     myDataSwapStore.setVersionsToKeep(0);
+    isKotlinCriDataGenerationEnabled = myContext.getKotlinCriStoragePath() != null;
   }
 
   public void cleanBuildState() throws IOException {
-    if (myOutputBuilder != null) {
-      myOutputBuilder.cleanBuildStateOnFullRebuild();
-    }
-    closeDataStorages(false);
+    getOutputBuilder().cleanBuildStateOnFullRebuild();
+
     Path output = myContext.getOutputZip();
     Path abiOutput = myContext.getAbiOutputZip();
 
     BuildProcessLogger logger = myContext.getBuildLogger();
     if (logger.isEnabled() && !myContext.isRebuild()) {
       // need this for tests
-      Set<String> deleted = new HashSet<>();
-      Path outBackup = DataPaths.getJarBackupStoreFile(myContext, output);
-      try (var out = new ZipOutputBuilderImpl(Files.exists(outBackup)? outBackup : output)) {
-        collect(out.getEntryNames(), deleted);
+      Iterable<String> paths = null;
+      if (myOutputBuilder != null) {
+        // if output builder is open now, collect most recent data from it
+        paths = myOutputBuilder.getEntryNames();
       }
-      if (!isEmpty(deleted)) {
-        logger.logDeletedPaths(deleted);
+      else {
+        // collect paths from disk
+        Path outBackup = DataPaths.getJarBackupStoreFile(myContext, output);
+        try (var is = new BufferedInputStream(Files.newInputStream(Files.exists(outBackup)? outBackup : output))) {
+          paths = collect(map(new ZipEntryIterator(is), ze -> ze.getEntry().getName()), new ArrayList<>());
+        }
+        catch (IOException ignored) {
+          // ignore corrupted or non-existing zips
+        }
+      }
+      if (paths != null) {
+        logger.logDeletedPaths(filter(paths, n -> !n.endsWith("/") && !"__index__".equals(n)));
       }
     }
+
+    closeDataStorages(false);
 
     Utils.deleteIfExists(output);
     if (abiOutput != null) {
@@ -76,18 +109,7 @@ public class StorageManager implements CloseableExt {
   }
 
   public void cleanTrashDir() throws IOException {
-    deleteRecursively(DataPaths.getTrashDir(myContext));
-  }
-
-  public static Path cleanDir(Path dir) throws IOException {
-    if (Files.exists(dir)) {
-      try (var files = Files.list(dir)) {
-        for (Path file : files.toList()) {
-          Utils.deleteIfExists(file);
-        }
-      }
-    }
-    return dir;
+    Utils.deleteRecursively(DataPaths.getTrashDir(myContext));
   }
 
   public <K, V> Map<K, V> createOffHeapMap(String name) {
@@ -100,14 +122,38 @@ public class StorageManager implements CloseableExt {
 
   @NotNull
   public GraphConfiguration getGraphConfiguration() throws IOException {
-    GraphConfiguration config = myGraphConfig;
-    if (config == null) {
-      DependencyGraphImpl graph = new DependencyGraphImpl(
-        new PersistentMVStoreMapletFactory(DataPaths.getDepGraphStoreFile(myContext).toString(), Math.min(8, Runtime.getRuntime().availableProcessors()))
-      );
-      myGraphConfig = config = GraphConfiguration.create(graph, myContext.getPathMapper());
+    if (myGraphConfig != null) {
+      return myGraphConfig;
     }
-    return config;
+
+    DependencyGraphImpl graph = createDependencyGraph();
+    myGraphConfig = GraphConfiguration.create(graph, myContext.getPathMapper());
+    return myGraphConfig;
+  }
+
+  @SuppressWarnings("unchecked")
+  @NotNull
+  private DependencyGraphImpl createDependencyGraph() throws IOException {
+    var filePath = DataPaths.getDepGraphStoreFile(myContext).toString();
+    int maxBuilderThreads = Math.min(8, Runtime.getRuntime().availableProcessors());
+    var containerFactory = new PersistentMVStoreMapletFactory(filePath, maxBuilderThreads);
+
+    try {
+      if (isKotlinCriDataGenerationEnabled) {
+        return new DependencyGraphImpl(
+          containerFactory,
+          DependencyGraphImpl.IndexFactory.create(LookupsIndex::new, KotlinSubclassesIndex::new)
+        );
+      }
+      else {
+        return new DependencyGraphImpl(containerFactory);
+      }
+    }
+    catch (Throwable e) {
+      // treat any unexpected exception on graph initialization as graph storage corruption
+      // the calling logic will decide on the way the error is handled
+      throw new IOException(e);
+    }
   }
 
   @NotNull
@@ -341,28 +387,4 @@ public class StorageManager implements CloseableExt {
     });
   }
 
-  private static void deleteRecursively(Path dataDir) throws IOException {
-    if (Files.exists(dataDir)) {
-      Files.walkFileTree(dataDir, new SimpleFileVisitor<>() {
-        @Override
-        public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-          Utils.deleteIfExists(file);
-          return FileVisitResult.CONTINUE;
-        }
-
-        @Override
-        public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-          if (exc != null) {
-            throw exc;
-          }
-          try {
-            Utils.deleteIfExists(dir);
-          }
-          catch (DirectoryNotEmptyException ignore) {
-          }
-          return FileVisitResult.CONTINUE;
-        }
-      });
-    }
-  }
 }

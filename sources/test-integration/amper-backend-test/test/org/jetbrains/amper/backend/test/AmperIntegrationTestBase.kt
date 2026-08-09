@@ -7,10 +7,12 @@
 package org.jetbrains.amper.backend.test
 
 import com.github.ajalt.mordant.terminal.Terminal
-import org.jetbrains.amper.cli.CliContext
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.frontend.project.AmperProjectContext
 import org.jetbrains.amper.problems.reporting.CollectingProblemReporter
+import org.jetbrains.amper.problems.reporting.NoopProblemReporter
+import org.jetbrains.amper.problems.reporting.anyProblemsReported
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.TempDirExtension
 import org.junit.jupiter.api.extension.RegisterExtension
@@ -50,7 +52,7 @@ abstract class AmperIntegrationTestBase {
     protected fun setupTestProject(
         testProjectPath: Path,
         copyToTemp: Boolean,
-    ): CliContext {
+    ): ProjectCliContext {
         require(testProjectPath.exists()) { "Test project is missing at $testProjectPath" }
 
         val projectRoot = if (copyToTemp) testProjectPath.copyToTempRoot() else testProjectPath
@@ -61,14 +63,15 @@ abstract class AmperIntegrationTestBase {
             AmperProjectContext.create(rootDir = projectRoot, buildDir = buildDir)
                 ?: error("No Kotlin project found at $projectRoot")
         }
-        if (problemReporter.problems.isNotEmpty()) {
+        if (problemReporter.anyProblemsReported) {
             fail("Error in the test project's project.yaml:\n${problemReporter.problems.joinToString("\n")}")
         }
-        return CliContext(
+        return ProjectCliContext(
             commandName = "integration-test-base",
             projectContext = projectContext,
             userCacheRoot = userCacheRoot,
             terminal = Terminal(),
+            problemReporter = NoopProblemReporter,
         )
     }
 

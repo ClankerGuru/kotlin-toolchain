@@ -18,6 +18,7 @@ import org.jetbrains.amper.test.spans.kotlinJvmCompilationSpans
 import org.jetbrains.amper.test.spans.withAmperModule
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import java.io.File
 import java.nio.file.Path
 import java.util.jar.Attributes
 import java.util.jar.JarFile
@@ -29,6 +30,7 @@ import kotlin.io.path.isRegularFile
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 import kotlin.io.path.pathString
+import kotlin.io.path.readBytes
 import kotlin.io.path.readText
 import kotlin.io.path.walk
 import kotlin.io.path.writeText
@@ -36,7 +38,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
-import kotlin.test.fail
 
 @ParameterizedTest(name = "{displayName}; jps={0}")
 @ValueSource(booleans = [true, false])
@@ -67,9 +68,18 @@ class AmperBuildTest : AmperCliTestBase() {
         }
     }
 
+    // KTC-5395
+    @Test
+    fun `internal declarations are accessible in native test source sets`() = runSlowTest {
+        runCli(
+            projectDir = testProject("ktc-5395"),
+            "build", "--platform=linuxX64",
+        )
+    }
+
     @Test
     fun `incremental jvm build`() = runSlowTest {
-        val projectDir = testProject("multi-module")
+        val projectDir = testProject("incremental-compilation")
         val result1 = runCli(projectDir = projectDir, "build")
         result1.withTelemetrySpans {
             kotlinJvmCompilationSpans.withAmperModule("shared").assertTimes(2) // main & test
@@ -88,6 +98,7 @@ class AmperBuildTest : AmperCliTestBase() {
         val appClassesState = computeFileStates(appClasses)
 
         projectDir.resolve("shared/src/World.kt").replaceInText("\"World\"", "\"New World\"")
+
         val resultModifiedRun = runCli(projectDir = projectDir, "run")
         resultModifiedRun.withTelemetrySpans {
             kotlinJvmCompilationSpans.withAmperModule("shared").assertSingle() // tests don't need recompilation
@@ -96,6 +107,25 @@ class AmperBuildTest : AmperCliTestBase() {
         }
         resultModifiedRun.assertStdoutContains("Hello, New World!")
         assertEquals(appClassesState, computeFileStates(appClasses), "Classes in 'app' module shouldn't have changed thanks to incremental compilation")
+
+        val worldClass = resultModifiedRun.buildDir / "artifacts/CompiledJvmArtifact/sharedjvm/kotlin-output/World.class"
+        assertEquals(65 /* for Java 21 */, majorClassVersion(worldClass), "Classes should initially target bytecode 21 (major version 65)")
+
+        projectDir.resolve("common.module-template.yaml").replaceInText("release: 21", "release: 17")
+        runCli(projectDir = projectDir, "build")
+        assertEquals(61 /* for Java 17 */, majorClassVersion(worldClass), "Classes should be recompiled to bytecode 17 (major version 61)")
+    }
+
+    private fun majorClassVersion(classFile: Path): Int {
+        val classBytes = classFile.readBytes() // it's small enough to be OK
+        // sanity check that we're reading a class file
+        check(0xCA.toByte() == classBytes[0])
+        check(0xFE.toByte() == classBytes[1])
+        check(0xBA.toByte() == classBytes[2])
+        check(0xBE.toByte() == classBytes[3])
+
+        return ((classBytes[6].toInt() and 0xFF) shl 8) or
+                (classBytes[7].toInt() and 0xFF)
     }
 
     private fun computeFileStates(dir: Path): List<String> = dir.listDirectoryEntries()
@@ -175,43 +205,29 @@ class AmperBuildTest : AmperCliTestBase() {
             assertEmptyStdErr = false,
         )
 
-        val actualStderr = r.stderr.lines().filter { it.isNotBlank() }.joinToString("\n")
-        val sharedModule = r.projectDir.resolve("shared/module.yaml")
+        // The order and set of "ERROR: Task ..." lines is non-deterministic depending on task execution
+        // order and which tasks fail first, so we exclude them here and assert on the diagnostic block only.
+        val actualStderr = r.stderr.lines()
+            .filter { it.isNotBlank() }
+            .filterNot { it.startsWith("ERROR: Task ") }
+            .joinToString("\n")
 
-        // Prepend \n manually, since trimIndent will remove it.
-        val sharedErrorPart = "\n" + """
-            $sharedModule:6:5: Unable to resolve dependency org.junit.jupiter:junit-jupiter-api:9999
-              Unable to download checksums of file junit-jupiter-api-9999.pom
-              Unable to download checksums of file junit-jupiter-api-9999.module
-            Repositories used for resolution:
-              - https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
-              - https://maven.google.com
-            """.trimIndent()
-        
-        // Could be any of them:
-        fun errorPrefix(module: String, task: String) = 
-            "ERROR: Task ':$module:$task' failed: Unable to resolve dependencies for module $module:"
-        val expectedOf = listOf(
-            errorPrefix("app", "resolveDependenciesJvm") + sharedErrorPart.repeat(1),
-            errorPrefix("app", "resolveDependenciesJvmTest") + sharedErrorPart.repeat(1),
-            errorPrefix("shared", "resolveDependenciesJvm") + sharedErrorPart.repeat(2),
-            errorPrefix("shared", "resolveDependenciesJvmTest") + sharedErrorPart.repeat(2),
-        )
+        val expected = """
+        |    ╭─ ERROR: Unable to resolve dependency org.junit.jupiter:junit-jupiter-api:9999
+        |    │   Unable to download checksums of file junit-jupiter-api-9999.pom
+        |    │   Unable to download checksums of file junit-jupiter-api-9999.module
+        |    │ Repositories used for resolution:
+        |    │   - https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
+        |    │   - https://maven.google.com
+        |    │
+        |    │ → shared${File.separator}module.yaml:6:5
+        |    │
+        |  6 │   - org.junit.jupiter:junit-jupiter-api:9999
+        |    │     ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+        |    ╰─
+        """.trimMargin()
 
-        if (actualStderr !in expectedOf) {
-            val expectedActualComparisonText = buildString {
-                expectedOf.forEachIndexed { index, it ->
-                    appendLine(it.prependIndent("EXPECTED$index> "))
-                    appendLine()
-                }
-                appendLine(actualStderr.prependIndent("ACTUAL> "))
-            }
-
-            // produce IDEA-viewable diff
-            println(expectedActualComparisonText)
-
-            fail("Kotlin Toolchain error doesn't match expected dependency resolution errors:\n$expectedActualComparisonText")
-        }
+        assertEquals(expected, actualStderr)
     }
 
     @Test
@@ -322,6 +338,38 @@ class AmperBuildTest : AmperCliTestBase() {
            |    │ ⌃⌃⌃⌃⌃⌃⌃
            |    ╰─
         """.trimMargin())
+    }
+
+    @Test
+    fun `kotlin warnings are replayed from incremental cache`() = runSlowTest {
+        val projectContext = testProject("kotlin-diagnostics-warnings")
+        val filePath = Path("src/main.kt").pathString
+        val firstWarning = """
+           |    ╭─ WARNING: Unused return value of 'foo'.
+           |    │ → $filePath:9:5 (kotlin-diagnostics-warnings)
+           |    │
+           |  9 │     foo()
+           |    │     ⌃⌃⌃
+           |    ╰─
+        """.trimMargin()
+
+        val firstRun = runCli(projectDir = projectContext, "build")
+        firstRun.assertStdoutContains(firstWarning)
+
+        val secondRun = runCli(projectDir = projectContext, "build")
+        secondRun.readTelemetrySpans().kotlinJvmCompilationSpans.assertNone()
+        secondRun.assertStdoutContains(firstWarning)
+    }
+
+    @Test
+    fun `wasm js app should compile wasm js`() = runSlowTest {
+        val projectContext = testProject("wasm-js-app")
+        val result = runCli(projectDir = projectContext, "build", "--platform=wasmJs")
+
+        assertTrue {
+            val wasmFile = result.getTaskOutputPath(":wasm-js-app:buildWasmJsAppWasmJsDebug") / "wasm-js-app.wasm"
+            wasmFile.exists()
+        }
     }
 
     // AMPER-5259

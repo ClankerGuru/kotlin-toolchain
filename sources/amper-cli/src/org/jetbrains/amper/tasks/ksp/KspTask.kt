@@ -6,13 +6,15 @@ package org.jetbrains.amper.tasks.ksp
 
 import org.jetbrains.amper.CliReportingMavenResolver
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
+import org.jetbrains.amper.cli.logging.infoNoConsole
+import org.jetbrains.amper.compilation.CompilationUserSettings
+import org.jetbrains.amper.compilation.downloadNativeCompiler
 import org.jetbrains.amper.compilation.kotlinModuleName
 import org.jetbrains.amper.compilation.serializableCompilationSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
@@ -25,11 +27,11 @@ import org.jetbrains.amper.frontend.aomBuilder.kspGeneratedKotlinSourcesPath
 import org.jetbrains.amper.frontend.aomBuilder.kspGeneratedResourcesPath
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.dr.resolver.toIncrementalCacheResult
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.incrementalcache.executeForFiles
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.kotlin.native.toKonanPlatform
 import org.jetbrains.amper.ksp.Ksp
 import org.jetbrains.amper.ksp.KspCommonConfig
 import org.jetbrains.amper.ksp.KspCompilationType
@@ -40,6 +42,8 @@ import org.jetbrains.amper.ksp.KspNativeConfig
 import org.jetbrains.amper.ksp.KspOutputPaths
 import org.jetbrains.amper.ksp.WebBackend
 import org.jetbrains.amper.ksp.downloadKspJars
+import org.jetbrains.amper.problems.reporting.ProblemReporter
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.ClasspathProvider
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -116,7 +120,8 @@ internal class KspTask(
         conventionPath = leafFragment.kspGeneratedResourcesPath(buildOutputRoot.path),
     )
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val jdk = jdkProvider.getJdkOrUserError(leafFragment.settings.jvm.jdk)
 
         val kspVersion = fragments.singleLeafFragment().settings.kotlin.ksp.version
@@ -165,6 +170,7 @@ internal class KspTask(
         )
     }
 
+    context(_: ProblemReporter)
     private suspend fun downloadKspCli(kspVersion: String): List<Path> {
         val repositories = module.mavenResolveRepositories.map { it.toRepository() }.distinct()
         val kspDownloadConfiguration = mapOf(
@@ -181,6 +187,7 @@ internal class KspTask(
         }.outputFiles
     }
 
+    context(_: ProblemReporter)
     private suspend fun Ksp.runKsp(
         compileLibraries: List<Path>,
         kspOutputPaths: KspOutputPaths,
@@ -223,8 +230,9 @@ internal class KspTask(
                 sharedConfig()
                 targetName = platform.schemaValue
 
-                // TODO should we add stdlib and platform libs manually like in the KSP Gradle plugin?
+                // Add stdlib and platform libs manually like in the KSP Gradle plugin (AMPER-4398).
                 // https://github.com/google/ksp/blob/e1b8468309aeff7912420a202300751783d0b2c9/gradle-plugin/src/main/kotlin/com/google/devtools/ksp/gradle/KspAATask.kt#L474-L486
+                libraries = compileLibraries + provisionRequiredNativePlatformLibs(compilationSettings)
             }
         }
         val legacyListMode = KspConfig.needsLegacyListMode(kspVersion)
@@ -237,11 +245,11 @@ internal class KspTask(
         val inputFiles = kspProcessorClasspath + sources + compileLibraries
 
         incrementalCache.executeForFiles("${taskName.id.value}-run-ksp", configuration, inputFiles) {
-            kspOutputPaths.outputDirs.forEach(::cleanDirectory)
+            kspOutputPaths.outputDirs.forEach { it.clean() }
             if (sources.isEmpty()) {
                 logger.debug("No sources were found for ${fragments.identificationPhrase()}, skipping KSP")
             } else {
-                logger.info("Running KSP on ${fragments.identificationPhrase()}")
+                logger.infoNoConsole("Running KSP on ${fragments.identificationPhrase()}")
                 run(
                     compilationType = kspCompilationType,
                     processorClasspath = kspProcessorClasspath,
@@ -250,6 +258,24 @@ internal class KspTask(
                 )
             }
             kspOutputPaths.outputDirs
+        }
+    }
+
+    /**
+     * Provisions the stdlib and platform libs of the K/N distribution manually like
+     * [in the KSP Gradle plugin](https://github.com/google/ksp/blob/e1b8468309aeff7912420a202300751783d0b2c9/gradle-plugin/src/main/kotlin/com/google/devtools/ksp/gradle/KspAATask.kt#L474-L486).
+     *
+     * KSP needs this to know about stdlib declarations (see AMPER-4398 for example failures).
+     */
+    context(_: ProblemReporter)
+    private suspend fun provisionRequiredNativePlatformLibs(compilationSettings: CompilationUserSettings): List<Path> {
+        val kotlinVersion = compilationSettings.kotlin.compilerVersion
+        val konanData = downloadNativeCompiler(kotlinVersion, userCacheRoot, jdkProvider).konanDistribution
+        return buildList {
+            if (konanData.stdlibDir.exists()) {
+                add(konanData.stdlibDir)
+            }
+            addAll(konanData.platformLibs(platform.toKonanPlatform()))
         }
     }
 

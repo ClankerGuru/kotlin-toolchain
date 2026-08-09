@@ -6,7 +6,8 @@ package org.jetbrains.amper.cli.test
 
 import io.opentelemetry.api.common.AttributeKey
 import org.jetbrains.amper.cli.test.utils.UpdatedAttribute
-import org.jetbrains.amper.cli.test.utils.iosKotlinTests
+import org.jetbrains.amper.cli.test.utils.assertStderrContains
+import org.jetbrains.amper.cli.test.utils.assertStdoutContains
 import org.jetbrains.amper.cli.test.utils.konancSpans
 import org.jetbrains.amper.cli.test.utils.readTelemetrySpans
 import org.jetbrains.amper.cli.test.utils.runSlowTest
@@ -15,16 +16,18 @@ import org.jetbrains.amper.cli.test.utils.xcodeProjectGenSpans
 import org.jetbrains.amper.cli.test.utils.xcodeProjectManagementSpans
 import org.jetbrains.amper.cli.test.utils.xcodebuildSpans
 import org.jetbrains.amper.telemetry.getAttribute
+import org.jetbrains.amper.test.AmperCliResult
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.LocalAmperPublication
 import org.jetbrains.amper.test.MacOnly
 import org.jetbrains.amper.test.spans.FilteredSpans
+import org.junit.jupiter.api.Disabled
+import java.nio.file.Path
 import java.util.*
 import kotlin.io.path.copyToRecursively
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
 import kotlin.io.path.pathString
-import kotlin.test.Ignore
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -155,7 +158,8 @@ class IosProjectsTest : AmperCliTestBase() {
         }
         result.withTelemetrySpans {
             xcodeProjectGenSpans.assertSingle()
-            xcodebuildSpans.assertTimes(3)
+            // Current spans are for [iosArm64, iosSimulatorArm64]
+            xcodebuildSpans.assertTimes(2)
         }
 
         val runResult = runCli(
@@ -165,28 +169,25 @@ class IosProjectsTest : AmperCliTestBase() {
             assertEmptyStdErr = false,
             expectedExitCode = 1,
         )
-        assertContains(
-            runResult.stderr, "Running an unsigned app on a physical device (iosArm64) is not possible. " +
+        runResult.assertStderrContains(
+            "Running an unsigned app on a physical device (iosArm64) is not possible. " +
                     "Please select a development team in the Xcode project editor (Signing & Capabilities) " +
                     "or use a simulator platform instead."
         )
     }
 
     @Test
-    @Ignore("until AMPER-4070 is fixed")
     fun `run kotlin tests in simulator`() = runSlowTest {
         val result = runCli(
             projectDir = testProject("ios/simpleTests"),
             "test",
             assertEmptyStdErr = false,
         )
-        result.withTelemetrySpans {
-            val testsStdOut = iosKotlinTests.assertZeroExitCode().getAttribute(AttributeKey.stringKey("stdout"))
-            assertTrue(testsStdOut.contains("##teamcity[testSuiteFinished name='SimpleTest']"))
-        }
+        result.assertStdoutContains("Completed SimpleTest")
     }
 
     @Test
+    @Disabled("X64 should be removed in the future. Keeping this test for now as disabled just for the case.")
     fun `compose-multiplatform - build debug with xcodebuild`() = runSlowTest {
         val tempProjectDir = (tempRoot / UUID.randomUUID().toString() / "non-intel").createDirectories()
         (Dirs.amperTestProjectsRoot / "ios/non-intel").copyToRecursively(tempProjectDir, followLinks = false)
@@ -200,11 +201,28 @@ class IosProjectsTest : AmperCliTestBase() {
             "-sdk", "iphonesimulator",
         )
         assertNotEquals(illegal = 0, actual = result.exitCode)
-        assertContains(result.stdout, """
+        assertContains(
+            result.stdout, """
             ERROR: Platform 'iosX64' is not found for iOS module 'non-intel'.
             The module has declared platforms: IOS_ARM64 IOS_SIMULATOR_ARM64.
             Please declare the required platform explicitly in the module's file.
-        """.trimIndent())
+        """.trimIndent()
+        )
+    }
+
+    @Test
+    fun `manage-xcode IDE task generates Xcode project`() = runSlowTest {
+        suspend fun runManageXcode(projectDir: Path): AmperCliResult = runCli(
+            projectDir = projectDir,
+            "ide-integration", "manage-xcode",
+            assertEmptyStdErr = false,
+        )
+
+        val firstResult = runManageXcode(testProject("ios/compose"))
+        firstResult.readTelemetrySpans().xcodeProjectGenSpans.assertSingle()
+
+        val secondResult = runManageXcode(firstResult.projectDir)
+        secondResult.readTelemetrySpans().xcodeProjectGenSpans.assertNone()
     }
 }
 

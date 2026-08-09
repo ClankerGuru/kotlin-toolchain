@@ -6,7 +6,8 @@ package org.jetbrains.amper.tasks.native
 
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
+import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.KotlinCompilationType
@@ -16,7 +17,6 @@ import org.jetbrains.amper.compilation.kotlinNativeCompilerArgs
 import org.jetbrains.amper.compilation.serializableKotlinSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -27,9 +27,9 @@ import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.fragmentsTargeting
 import org.jetbrains.amper.frontend.isDescendantOf
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.TaskOutputRoot
 import org.jetbrains.amper.tasks.TaskResult
@@ -84,7 +84,8 @@ internal class NativeLinkTask(
         quantifier = Quantifier.AnyOrNone,
     )
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): Result {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): Result {
         val fragments = module.fragments.filter {
             it.platforms.contains(platform) && it.isTest == isTest
         }
@@ -107,7 +108,7 @@ internal class NativeLinkTask(
         if (includeArtifact == null && isTest) {
             // We may skip linking for test specifically if there's no compiled code in the fragments.
             // Libraries are of no interest here because they can't contain any tests
-            logger.info("No test code was found compiled for ${fragments.identificationPhrase()}, skipping linking")
+            logger.debug("No test code was found compiled for ${fragments.identificationPhrase()}, skipping linking")
             return Result(
                 linkedBinary = null,
             )
@@ -122,7 +123,7 @@ internal class NativeLinkTask(
         check(exportedKLibDependencies.size == exportedKLibTaskIds.size)
 
         val compiledKLibs = compileKLibDependencies.mapNotNull { it.compiledKlib } +
-                cinteropKlibs.flatMap { it.allKlibs() }.map { it.path }
+                cinteropKlibs.flatMap { it.allKlibs() }
         val exportedKLibs = exportedKLibDependencies.mapNotNull { it.compiledKlib }
 
         val kotlinUserSettings = fragments.singleLeafFragment().serializableKotlinSettings()
@@ -158,12 +159,12 @@ internal class NativeLinkTask(
             ),
             inputFiles = inputFiles,
         ) {
-            cleanDirectory(taskOutputRoot.path)
+            taskOutputRoot.path.clean()
 
             if (isTest) {
                 logger.debug("Linking native test executable for module '${module.userReadableName}' on platform '${platform.pretty}'...")
             } else {
-                val binaryKind = when(compilationType) {
+                val binaryKind = when (compilationType) {
                     KotlinCompilationType.IOS_FRAMEWORK -> "framework"
                     else -> "executable"
                 }
@@ -173,7 +174,7 @@ internal class NativeLinkTask(
                     userReadableError("Unable to link: there are no inputs (libraries or compiled source code). " +
                             "Ensure that there are sources and/or dependencies for $fragmentsString")
                 }
-                logger.info("Linking native '${platform.pretty}' $binaryKind for module '${module.userReadableName}'...")
+                logger.infoNoConsole("Linking native ${platform.pretty} $binaryKind for module '${module.userReadableName}'...")
             }
 
             val artifactPath = taskOutputRoot.path.resolve(compilationType.outputFilename(module, platform, isTest))

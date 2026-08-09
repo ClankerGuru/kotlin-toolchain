@@ -25,6 +25,8 @@ import nl.adaptivity.xmlutil.serialization.XmlChildrenName
 import nl.adaptivity.xmlutil.serialization.XmlElement
 import nl.adaptivity.xmlutil.serialization.XmlSerialName
 import org.jetbrains.amper.dependency.resolution.resolveSingleVersion
+import org.jetbrains.amper.incrementalcache.DynamicInputs
+import org.jetbrains.amper.system.info.OsFamily
 
 internal val xml = XML {
     defaultPolicy {
@@ -300,9 +302,9 @@ operator fun Dependencies?.plus(other: Dependencies?): Dependencies? {
 operator fun Dependencies.plus(other: Dependencies?): Dependencies {
     val allDependencies = this.dependencies + (other?.dependencies ?: emptyList())
     return Dependencies(
-        // Keep a single dependency constraint per artifact
+        // Keep a single declaration per [Dependency.managementKey]
         // (closest to the original pom => the first one in the list)
-        allDependencies.distinctBy { it.groupId to it.artifactId }
+        allDependencies.distinctBy { it.managementKey }
     )
 }
 
@@ -339,6 +341,14 @@ data class Dependency(
     @XmlElement(true)
     val exclusions: Exclusions? = null,
 )
+
+/**
+ * The key a dependency declaration is identified by while merging the `dependencies` sections of several poms.
+ * It matches the key used by Maven (see `org.apache.maven.model.Dependency.getManagementKey`),
+ * in particular, [Dependency.type] defaults to `jar` and [Dependency.classifier] is a part of the key.
+ */
+internal val Dependency.managementKey: String
+    get() = "$groupId:$artifactId:${type ?: "jar"}" + (classifier?.let { ":$it" } ?: "")
 
 @Serializable
 @XmlSerialName("exclusions", POM_XML_NAMESPACE_4_0_0)
@@ -425,37 +435,44 @@ data class ActivationOS(
     val version: String? = null,
 )
 
-internal fun Dependency.expandTemplates(project: Project): Dependency = copy(
-    groupId = groupId.expandTemplate(project),
-    artifactId = artifactId.expandTemplate(project),
-    version = version?.expandTemplate(project)?.resolveSingleVersion(),
-    type = type?.expandTemplate(project),
-    scope = scope?.expandTemplate(project),
+internal fun Dependency.expandTemplates(project: Project, dynamicInputs: DynamicInputs): Dependency = copy(
+    groupId = groupId.expandTemplate(project, dynamicInputs),
+    artifactId = artifactId.expandTemplate(project, dynamicInputs),
+    version = version?.expandTemplate(project, dynamicInputs)?.takeIf{ it.isNotBlank() }?.resolveSingleVersion(),
+    type = type?.expandTemplate(project, dynamicInputs)?.takeIf{ it.isNotBlank() },
+    classifier = classifier?.expandTemplate(project, dynamicInputs)?.takeIf{ it.isNotBlank() },
+    scope = scope?.expandTemplate(project, dynamicInputs)?.takeIf{ it.isNotBlank() },
 )
 
-internal fun Project.expandTemplates(): Project = copy(
-    packaging = packaging?.expandTemplate(this),
-    artifactId = artifactId?.expandTemplate(this),
-    groupId = groupId?.expandTemplate(this),
-    version = version?.expandTemplate(this),
+internal fun Project.expandTemplates(dynamicInputs: DynamicInputs): Project = copy(
+    packaging = packaging?.expandTemplate(this, dynamicInputs),
+    artifactId = artifactId?.expandTemplate(this, dynamicInputs),
+    groupId = groupId?.expandTemplate(this, dynamicInputs),
+    version = version?.expandTemplate(this, dynamicInputs),
 )
 
-internal fun String.expandTemplate(project: Project): String {
-    if (!contains("\${") || !contains("}")) {
+/**
+ * Substitutes references to the properties used in this string with their actual values the way Maven does
+ * (see `org.apache.maven.model.interpolation.AbstractStringBasedModelInterpolator.createValueSources`):
+ * built-in properties of the project, and the properties declared in its pom take precedence
+ * over system properties and environment variables.
+ */
+internal fun String.expandTemplate(project: Project, dynamicInputs: DynamicInputs): String {
+    if (!contains($$"${") || !contains("}")) {
         return this
     }
 
-    val keyStarts = indexOf("\${")
+    val keyStarts = indexOf($$"${")
     val keyEnds = indexOf("}")
 
-    val key = substring(keyStarts + "\${".length, keyEnds)
+    val key = substring(keyStarts + $$"${".length, keyEnds)
 
     // Maven resolves built-in properties prefixed with 'pom.'
     // the same way it resolves built-in properties prefixed with 'project.'
     val builtInPrefix = "project.".takeIf { key.startsWith(it) }
         ?: "pom.".takeIf { key.startsWith(it) }
 
-    val value = if (builtInPrefix != null) {
+    val builtInPropertyValue = if (builtInPrefix != null) {
         when (key.removePrefix(builtInPrefix)) {
             "groupId" -> project.groupId ?: project.parent?.groupId
             "artifactId" -> project.artifactId ?: project.parent?.artifactId
@@ -464,18 +481,38 @@ internal fun String.expandTemplate(project: Project): String {
             "parent.groupId" -> project.parent?.groupId
             "parent.artifactId" -> project.parent?.artifactId
             "parent.version" -> project.parent?.version
-            else -> project.properties?.properties?.get(key)
+            else -> null
         }
-    } else {
-        project.properties?.properties?.get(key)
-    }
+    } else null
 
-    if (value == null) {
-        return this
-    }
+    val value = builtInPropertyValue
+        ?: project.properties?.properties?.let { properties ->
+            if (properties.containsKey(key)) properties[key] ?: "" else null // null value works as well
+        }
+        ?: dynamicInputs.systemPropertyOrEnvironmentVariable(key)
+        // Maven keeps the references it failed to resolve as is
+        ?: return this
 
-    val expandedValue = substring(0, keyStarts) + value.expandTemplate(project) + substring(keyEnds + 1, this.length)
+    val expandedValue = substring(0, keyStarts) +
+            value.expandTemplate(project, dynamicInputs) +
+            substring(keyEnds + 1, this.length)
 
     // recursively replace all later properties in the given string
-    return expandedValue.expandTemplate(project)
+    return expandedValue.expandTemplate(project, dynamicInputs)
 }
+
+/**
+ * Resolves the value of the property [name] as Maven does: names prefixed with `env.` refer to environment variables,
+ * the rest refer to system properties.
+ *
+ * The access is registered as a dynamic input so that the cached resolution result is invalidated
+ * once the value changes.
+ */
+internal fun DynamicInputs.systemPropertyOrEnvironmentVariable(name: String): String? =
+    if (name.startsWith("env.")) {
+        name.substringAfter("env.")
+            .let { if (OsFamily.current.isWindows) it.uppercase() else it }
+            .let { readEnv(it) }
+    } else {
+        readSystemProperty(name)
+    }

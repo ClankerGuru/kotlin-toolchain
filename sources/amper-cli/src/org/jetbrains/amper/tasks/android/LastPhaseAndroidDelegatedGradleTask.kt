@@ -4,8 +4,8 @@
 
 package org.jetbrains.amper.tasks.android
 
-import org.jetbrains.amper.cli.AmperBuildLogsRoot
-import org.jetbrains.amper.cli.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperBuildLogsRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
@@ -41,14 +41,19 @@ abstract class LastPhaseAndroidDelegatedGradleTask(
 ) {
 
     override val additionalInputFiles: List<Path> = if (buildType == BuildType.Release) {
-        fragments
-            .flatMap {
-                buildList {
-                    module.source.moduleDir.let { moduleDir ->
-                        add((moduleDir / it.settings.android.signing.propertiesFile).toAbsolutePath())
-                        add(moduleDir / "proguard-rules.pro")
-                    }
+        buildList {
+            fragments.forEach { fragment ->
+                fragment.sourceAndroidConventionPaths?.let { paths ->
+                    add(paths.assetsPath)
+                    add(paths.jniLibsPath)
+                    add(paths.manifestPath)
+                    add(paths.resourcesPath)
+                }
+                module.source.moduleDir.let { moduleDir ->
+                    add((moduleDir / fragment.settings.android.signing.propertiesFile).toAbsolutePath())
+                    add(moduleDir / "proguard-rules.pro")
                 }
             }
+        }.distinct()
     } else emptyList()
 }

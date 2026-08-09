@@ -7,7 +7,7 @@ package org.jetbrains.amper.tasks.native
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.downloadNativeCompiler
@@ -17,12 +17,14 @@ import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.frontend.dr.resolver.native.commonizedPlatformsIdentifier
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
+import org.jetbrains.amper.kotlin.native.asCommonizerTarget
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
 import org.jetbrains.amper.processes.LoggingProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.TaskResult
@@ -52,7 +54,8 @@ class CommonizeNativeDistributionTask(
 
     private val kotlinDownloader = KotlinArtifactsDownloader(userCacheRoot, incrementalCache)
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         coroutineScope {
             model.nativePlatformSetsToCommonizeByKotlinVersion().forEach { [kotlinVersion, sharedPlatformSets] ->
                 launch {
@@ -63,20 +66,20 @@ class CommonizeNativeDistributionTask(
         return EmptyTaskResult
     }
 
+    context(_: ProblemReporter)
     private suspend fun commonize(kotlinVersion: String, sharedPlatformSets: Set<List<Platform>>) {
-        val sharedPlatforms = sharedPlatformSets.map {  it.commonizedPlatformsIdentifier() }.toSet()
+        val sharedPlatforms = sharedPlatformSets.map { it.asCommonizerTarget() }.toSet()
 
         // TODO Maybe this should be separated into something more than a suspend function.
         val compiler = downloadNativeCompiler(kotlinVersion, userCacheRoot, jdkProvider)
-        val cache = NativeDistributionCommonizerCache(compiler)
         val commonizerClasspath = kotlinDownloader.downloadKotlinCommonizerEmbeddable(kotlinVersion)
 
-        cache.writeCacheForUncachedTargets(sharedPlatforms) { todoOutputTargets ->
+        compiler.konanDistribution.commonizerCache.writeCacheForUncachedTargets(sharedPlatforms) { todoOutputTargets ->
             val commonizerArgs = buildList {
                 add("native-dist-commonize")
-                add("-distribution-path"); add(compiler.kotlinNativeHome.absolutePathString())
-                add("-output-path"); add(compiler.commonizedPath.absolutePathString())
-                add("-output-targets"); add(todoOutputTargets.joinToString(separator = ";"))
+                add("-distribution-path"); add(compiler.konanDistribution.homeDir.absolutePathString())
+                add("-output-path"); add(compiler.konanDistribution.commonizedRoot.absolutePathString())
+                add("-output-targets"); add(todoOutputTargets.joinToString(separator = ";") { it.targetNameForCompiler })
             }
 
             spanBuilder("kotlin-native-distribution-commonize")
@@ -87,8 +90,8 @@ class CommonizeNativeDistributionTask(
                         key = "native-dist-commonize-$todoOutputTargets",
                         inputValues = mapOf("commonizerArgs" to commonizerArgs.joinToString()),
                         inputFiles = listOf(
-                            compiler.kotlinNativeHome,
-                            compiler.commonizedPath,
+                            compiler.konanDistribution.homeDir,
+                            compiler.konanDistribution.commonizedRoot,
                             *commonizerClasspath.toTypedArray()
                         )
                     ) {
@@ -100,7 +103,7 @@ class CommonizeNativeDistributionTask(
                             classpath = commonizerClasspath,
                             programArgs = commonizerArgs,
                             argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
-                            outputListener = LoggingProcessOutputListener(logger),
+                            outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger)),
                         )
                         if (result.exitCode != 0) {
                             userReadableError("Kotlin commonizer invocation failed (see errors above)")

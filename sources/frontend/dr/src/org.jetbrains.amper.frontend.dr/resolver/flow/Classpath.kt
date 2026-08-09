@@ -1,5 +1,5 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.frontend.dr.resolver.flow
@@ -13,8 +13,8 @@ import org.jetbrains.amper.frontend.BomDependency
 import org.jetbrains.amper.frontend.DefaultScopedNotation
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.LocalModuleDependency
-import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.MavenDependencyBase
+import org.jetbrains.amper.frontend.Notation
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.allFragmentDependencies
 import org.jetbrains.amper.frontend.dr.resolver.AmperResolutionSettings
@@ -22,10 +22,11 @@ import org.jetbrains.amper.frontend.dr.resolver.DependenciesFlowType
 import org.jetbrains.amper.frontend.dr.resolver.DependencyNodeHolderWithNotationAndContext
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencyNodeWithModuleAndContext
 import org.jetbrains.amper.frontend.fragmentsTargeting
+import org.jetbrains.amper.frontend.fragmentsToDependOnFromOtherModuleFragmentWith
 
 /**
  * Performs the initial resolution of module classpath dependencies.
- * The resulting graph contains a node for every module dependency matching the resoution scope
+ * The resulting graph contains a node for every module dependency matching the resolution scope
  * as well as direct maven dependencies of that module.
  *
  * It doesn't download anything.
@@ -72,11 +73,10 @@ internal class Classpath(
         resolutionSettings: AmperResolutionSettings,
         sharedResolutionCache: Cache,
     ): ModuleDependencyNodeWithModuleAndContext {
-        return module.fragmentsModuleDependencies(flowType, resolutionSettings = resolutionSettings, sharedResolutionCache = sharedResolutionCache)
+        return module.fragmentsModuleDependencies(resolutionSettings = resolutionSettings, sharedResolutionCache = sharedResolutionCache)
     }
 
     private fun AmperModule.fragmentsModuleDependencies(
-        flowType: DependenciesFlowType.ClassPathType,
         directDependencies: Boolean = true,
         notation: LocalModuleDependency? = null,
         visitedModules: MutableSet<AmperModule> = mutableSetOf(),
@@ -91,12 +91,16 @@ internal class Classpath(
 
         val resolutionPlatforms = moduleContext.settings.platforms
 
-        // If a module test graph is resolved, then all module test fragments are taken into account
-        // as well as all main fragments from other modules referenced by the module test fragments.
-        val filterTestFragments = directDependencies && flowType.isTest
-
         val platforms = resolutionPlatforms.map { it.toPlatform() }.toSet()
-        val allMatchingFragments = this.fragmentsTargeting(platforms, filterTestFragments)
+        val allMatchingFragments = if (directDependencies) {
+            // If we are collecting direct dependencies, then we collect fragments targeting the resolution
+            // parameters.
+            this.fragmentsTargeting(platforms, isTest = flowType.isTest)
+        } else {
+            // If we are collecting dependencies transitively, we have different contract on how those are picked
+            // which matches the external Maven dependency resolution rules.
+            this.fragmentsToDependOnFromOtherModuleFragmentWith(platforms)
+        }
 
         if (initialFragment != null && initialFragment.module.userReadableName != this.userReadableName)
             error ("Given initialFragment doesn't belong to given module")
@@ -110,7 +114,7 @@ internal class Classpath(
 
         val dependencies = fragments
             .sortedForClasspath(platforms)
-            .flatMap { it.toDependencyNode(resolutionPlatforms, directDependencies, moduleContext, visitedModules, flowType, resolutionSettings, sharedResolutionCache) }
+            .flatMap { it.toDependencyNode(resolutionPlatforms, directDependencies, moduleContext, visitedModules, resolutionSettings, sharedResolutionCache) }
             .sortedByDescending { (it.notation as? DefaultScopedNotation)?.exported == true }
 
         val node = ModuleDependencyNodeWithModuleAndContext(
@@ -130,7 +134,6 @@ internal class Classpath(
         directDependencies: Boolean,
         moduleContext: Context,
         visitedModules: MutableSet<AmperModule>,
-        flowType: DependenciesFlowType.ClassPathType,
         resolutionSettings: AmperResolutionSettings,
         sharedResolutionCache: Cache,
     ): List<DependencyNodeHolderWithNotationAndContext> {
@@ -139,7 +142,7 @@ internal class Classpath(
             .mapNotNull { dependency ->
                 when (dependency) {
                     is MavenDependencyBase -> {
-                        val includeDependency = dependency.shouldBeAdded(platforms, directDependencies, flowType)
+                        val includeDependency = dependency.belongsToClasspath(platforms, directDependencies)
                         if (includeDependency) {
                             dependency.toFragmentDirectDependencyNode(this, directDependencies, moduleContext)
                         } else null
@@ -148,10 +151,10 @@ internal class Classpath(
                     is LocalModuleDependency -> {
                         val resolvedDependencyModule = dependency.module
                         if (!visitedModules.contains(resolvedDependencyModule)) {
-                            val includeDependency = dependency.shouldBeAddedByNotion(platforms, directDependencies, flowType)
+                            val includeDependency = dependency.belongsToClasspath(platforms, directDependencies)
                             if (includeDependency) {
                                 resolvedDependencyModule.fragmentsModuleDependencies(
-                                    flowType, directDependencies = false, notation = dependency, visitedModules = visitedModules,
+                                    directDependencies = false, notation = dependency, visitedModules = visitedModules,
                                     resolutionSettings = resolutionSettings,
                                     sharedResolutionCache = sharedResolutionCache
                                 )
@@ -169,14 +172,13 @@ internal class Classpath(
         return fragmentDependencies
     }
 
-    private fun MavenDependencyBase.shouldBeAdded(
+    fun Notation.belongsToClasspath(
         platforms: Set<ResolutionPlatform>,
         directDependencies: Boolean,
-        flowType: DependenciesFlowType.ClassPathType,
     ): Boolean {
         return when(this) {
-            is MavenDependency -> {
-                shouldBeAddedByNotion(platforms, directDependencies, flowType)
+            is DefaultScopedNotation -> {
+                shouldBeAddedByNotion(platforms, directDependencies)
             }
             is BomDependency -> {
                 when (flowType.scope) {
@@ -193,11 +195,11 @@ internal class Classpath(
     private fun DefaultScopedNotation.shouldBeAddedByNotion(
         platforms: Set<ResolutionPlatform>,
         directDependencies: Boolean,
-        flowType: DependenciesFlowType.ClassPathType,
     ): Boolean =
         when (flowType.scope) {
             // the compilation classpath graph contains direct and exported transitive dependencies,
-            // for native platforms the compilation classpath graph contains all transitive none-exported dependencies as well,
+            // for native platforms,
+            // the compilation classpath graph contains all transitive none-exported dependencies as well,
             // because native compilation (and linking) depends on entire transitive dependencies.
             // runtime-only dependencies are not included in the compilation classpath graph
             ResolutionScope.COMPILE -> compile && (directDependencies || exported || (flowType.includeNonExportedNative && platforms.all { it.nativeTarget != null } ))
@@ -226,3 +228,65 @@ internal class Classpath(
                 }
         }
 }
+
+/**
+ * Returns the list of dependencies this [Fragment] add to the classpath.
+ * The classpath is defined by the following parameters
+ * [scope], [platforms], [directDependencies] and [includeNonExportedNative]
+ *
+ * @param platforms a set of platforms resolution is made for. It might be different from the set of own [Fragment]
+ * platforms (in this case, [platforms] is a subset of this [Fragment.platforms]).
+ * @param scope resolution scope to form a classpath for
+ * @param directDependencies should be set to true if a caller is interested in the dependencies
+ * required for this particular fragment to be compiled or run. If that fragment is a nested dependency of some
+ * larger resolution scope, then the value should be set to false
+ * (in this case, for instance, non-exported COMPILE dependencies of the fragment
+ * won't be added to the resulting list, but only exported ones)
+ *  @param includeNonExportedNative Default value is true. It specifies if transitive COMPILE dependencies should
+ *  be included in the classpath for the native compilation (i.e., [platforms] contains native platforms only)
+ */
+private fun Fragment.classpath(
+    directDependencies: Boolean,
+    scope: ResolutionScope,
+    platforms: Set<ResolutionPlatform>,
+    includeNonExportedNative: Boolean = true,
+): List<Notation> {
+    check(this.platforms.map { it.toResolutionPlatform() }.toSet().containsAll(platforms)) {
+        "Given set of platforms $platforms must be a subset of the Fragment.platforms ${this.platforms}"
+    }
+    val classpath = Classpath(DependenciesFlowType.ClassPathType(
+        scope, platforms, isTest, includeNonExportedNative
+    ))
+    return with (classpath) {
+        externalDependencies.filter {
+            it.belongsToClasspath(
+                platforms,
+                directDependencies,
+            )
+        }
+    }
+}
+
+/**
+ * Returns a subset of dependencies of this [Fragment] that should be added
+ * to a classpath of another [Fragment] from a different module that depends on this one.
+ *
+ * The consumer classpath is defined by the following parameters
+ * [scope], [platforms] and [includeNonExportedNative]
+ *
+ * @param platforms a set of platforms resolution is made for. It might be different from the set of own [Fragment]
+ *  platforms (in this case, [platforms] is a subset of this [Fragment.platforms]).
+ *
+ * @param scope resolution scope to form a classpath for
+ *
+ * @param includeNonExportedNative Default value is true. It specifies if transitive COMPILE dependencies should
+ *  be included in the classpath for the native compilation (i.e., [platforms] contains native platforms only)
+ */
+fun Fragment.dependenciesAvailableForConsumerClasspath(
+    scope: ResolutionScope,
+    platforms: Set<ResolutionPlatform>,
+    includeNonExportedNative: Boolean = true,
+): List<Notation> = classpath(
+    directDependencies = false,
+    scope = scope, platforms = platforms, includeNonExportedNative = includeNonExportedNative
+)

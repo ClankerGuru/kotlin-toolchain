@@ -5,33 +5,38 @@
 package org.jetbrains.amper.tasks.jvm
 
 import com.github.ajalt.mordant.terminal.Terminal
+import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.trace.SpanBuilder
 import kotlinx.serialization.json.Json
 import org.apache.maven.artifact.versioning.ComparableVersion
 import org.jetbrains.amper.BuildPrimitives
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
-import org.jetbrains.amper.cli.AmperProjectRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.logging.withoutConsoleLogging
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.telemetry.setFragments
 import org.jetbrains.amper.cli.terminal.printCompilationSuccess
 import org.jetbrains.amper.cli.userReadableError
-import org.jetbrains.amper.compilation.CombiningKotlinLogger
 import org.jetbrains.amper.compilation.CompilationUserSettings
-import org.jetbrains.amper.compilation.ErrorsCollectorKotlinLogger
+import org.jetbrains.amper.compilation.CompilerBuildProblem
 import org.jetbrains.amper.compilation.JavaUserSettings
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
-import org.jetbrains.amper.compilation.TerminalCompilerMessageRenderer
-import org.jetbrains.amper.compilation.TerminalPrintingKotlinLogger
-import org.jetbrains.amper.compilation.asKotlinLogger
+import org.jetbrains.amper.compilation.ProblemReportingCompilerMessageRenderer
+import org.jetbrains.amper.compilation.bta.CombiningKotlinLogger
+import org.jetbrains.amper.compilation.bta.CompilationDetectingBuildMetricsCollector
+import org.jetbrains.amper.compilation.bta.ErrorsCollectorKotlinLogger
+import org.jetbrains.amper.compilation.bta.OpenTelemetryBuildMetricsCollector
+import org.jetbrains.amper.compilation.bta.TerminalPrintingKotlinLogger
+import org.jetbrains.amper.compilation.bta.asKotlinLogger
+import org.jetbrains.amper.compilation.bta.loadMaybeCachedImpl
 import org.jetbrains.amper.compilation.bta.makeClasspathEntrySnapshot
+import org.jetbrains.amper.compilation.bta.metrics.CombiningMetricsCollector
 import org.jetbrains.amper.compilation.downloadCompilerPlugins
 import org.jetbrains.amper.compilation.kotlinJvmCompilerArgs
 import org.jetbrains.amper.compilation.kotlinModuleName
-import org.jetbrains.amper.compilation.loadMaybeCachedImpl
 import org.jetbrains.amper.compilation.serializableCompilationSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.concurrency.mapConcurrently
@@ -45,12 +50,15 @@ import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.aomBuilder.javaAnnotationProcessingGeneratedSourcesPath
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.jdkSettings
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.problems.reporting.CollectingProblemReporter
+import org.jetbrains.amper.problems.reporting.ProblemReporter
+import org.jetbrains.amper.problems.reporting.plus
 import org.jetbrains.amper.processes.LoggingProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.withJavaArgFile
 import org.jetbrains.amper.tasks.ClasspathProvider
 import org.jetbrains.amper.tasks.CommonTaskUtils.userReadableList
@@ -70,7 +78,12 @@ import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.BuildType
 import org.jetbrains.kotlin.buildtools.api.BaseCompilationOperation.Companion.COMPILER_MESSAGE_RENDERER
-import org.jetbrains.kotlin.buildtools.api.CompilationResult
+import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration.Companion.MODULE_BUILD_DIR
+import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration.Companion.ROOT_PROJECT_DIR
+import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration.Companion.TRACK_CONFIGURATION_INPUTS
+import org.jetbrains.kotlin.buildtools.api.BuildOperation
+import org.jetbrains.kotlin.buildtools.api.CompilationResult.COMPILATION_SUCCESS
+import org.jetbrains.kotlin.buildtools.api.CompilerArgumentsParseException
 import org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger
 import org.jetbrains.kotlin.buildtools.api.KotlinToolchains
@@ -95,6 +108,15 @@ import kotlin.io.path.name
 import kotlin.io.path.pathString
 import kotlin.io.path.walk
 
+/**
+ * Incremental-cache output key used to persist compiler messages produced during JVM compilation.
+ *
+ * This allows replaying them in case of a cache hit.
+ *
+ * @see JvmCompileTask.replayCachedCompilerBuildProblems
+ */
+private const val JVM_COMPILER_BUILD_PROBLEMS_OUTPUT_KEY = "jvmCompilerBuildProblems"
+
 @OptIn(ExperimentalBuildToolsApi::class)
 internal class JvmCompileTask(
     override val module: AmperModule,
@@ -113,7 +135,8 @@ internal class JvmCompileTask(
     override val platform: Platform = Platform.JVM,
     private val processRunner: ProcessRunner,
     private val terminal: Terminal,
-): ArtifactTaskBase(), BuildTask {
+    private val openTelemetry: OpenTelemetry,
+) : ArtifactTaskBase(), BuildTask {
 
     init {
         require(platform == Platform.JVM || platform == Platform.ANDROID) {
@@ -150,7 +173,8 @@ internal class JvmCompileTask(
     // This path is voluntarily not tied to the current module, so the snapshots are shared
     private val icSnapshotsDir: Path = buildOutputRoot.path / "ic-cache/classpath-snapshots"
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         require(fragments.isNotEmpty()) {
             "fragments list is empty for jvm compile task, module=${module.userReadableName}"
         }
@@ -244,10 +268,11 @@ internal class JvmCompileTask(
                 }
 
             val outputPaths = mutableListOf<Path>()
+            val allCompilerProblems = mutableListOf<CompilerBuildProblem>()
 
             if (nonEmptySourceDirs.isNotEmpty()) {
                 logger.infoNoConsole("Compiling module '${module.userReadableName}' for platform '${platform.pretty}'...")
-                compileSources(
+                val result = compileSources(
                     jdk = jdk,
                     sourceDirectories = nonEmptySourceDirs,
                     additionalSources = additionalSources,
@@ -258,6 +283,7 @@ internal class JvmCompileTask(
                     javaAnnotationProcessorsGeneratedDir = javaAnnotationProcessorsGeneratedDir,
                     tempRoot = tempRoot,
                 )
+                allCompilerProblems.addAll(result.problems)
                 if (compiledJvmArtifact.kotlinCompilerOutputRoot.exists()) {
                     outputPaths.add(compiledJvmArtifact.kotlinCompilerOutputRoot.toAbsolutePath())
                 }
@@ -267,7 +293,11 @@ internal class JvmCompileTask(
                 if (javaAnnotationProcessorsGeneratedDir.exists()) {
                     outputPaths.add(javaAnnotationProcessorsGeneratedDir)
                 }
-                terminal.printCompilationSuccess(module, platform, isTest)
+                if (result.didCompileSomething) {
+                    terminal.printCompilationSuccess(module, platform, isTest)
+                } else {
+                    logger.debug("Up-to-date compilation result for ${fragments.identificationPhrase()}")
+                }
             } else {
                 logger.debug("No sources were found for ${fragments.identificationPhrase()}, skipping compilation")
             }
@@ -290,7 +320,15 @@ internal class JvmCompileTask(
                 BuildPrimitives.copy(from = resource, to = dest, overwrite = overwrite)
             }
 
-            return@execute IncrementalCache.ExecutionResult(outputPaths)
+            return@execute IncrementalCache.ExecutionResult(
+                outputFiles = outputPaths,
+                outputValues = mapOf(
+                    JVM_COMPILER_BUILD_PROBLEMS_OUTPUT_KEY to Json.encodeToString(allCompilerProblems),
+                ),
+            )
+        }
+        if (result.loadedFromCache) {
+            replayCachedCompilerBuildProblems(result)
         }
 
         return Result(
@@ -307,6 +345,7 @@ internal class JvmCompileTask(
         )
     }
 
+    context(_: ProblemReporter)
     private suspend fun compileSources(
         jdk: Jdk,
         sourceDirectories: List<Path>,
@@ -317,7 +356,7 @@ internal class JvmCompileTask(
         javaAnnotationProcessorClasspath: List<Path>,
         tempRoot: AmperProjectTempRoot,
         javaAnnotationProcessorsGeneratedDir: Path,
-    ) {
+    ): CompilationResult {
         for (friendPath in friendPaths) {
             require(classpath.contains(friendPath)) {
                 "The classpath must contain all friend paths, but '$friendPath' is not in '${classpath.joinToString(File.pathSeparator)}'"
@@ -327,13 +366,15 @@ internal class JvmCompileTask(
         val sourcesFiles = sourceDirectories.flatMap { it.walk() }
         val kotlinFilesToCompile = sourcesFiles.filter { it.extension == "kt" }
         val javaFilesToCompile = sourcesFiles.filter { it.extension == "java" }
+        val allCompilerProblems = mutableListOf<CompilerBuildProblem>()
+        var didCompileSomething = false
 
         if (kotlinFilesToCompile.isNotEmpty()) {
             // Enable multi-platform support only if targeting other than JVM platforms
             // or having a common and JVM fragments (like src and src@jvm directories)
             val isMultiplatform = (module.leafPlatforms - Platform.JVM).isNotEmpty() || sourceDirectories.size > 1
 
-            compileKotlinSources(
+            val result = compileKotlinSources(
                 userSettings = userSettings,
                 isMultiplatform = isMultiplatform,
                 classpath = classpath,
@@ -342,6 +383,8 @@ internal class JvmCompileTask(
                 additionalSourceRoots = additionalSources,
                 friendPaths = friendPaths,
             )
+            allCompilerProblems.addAll(result.problems)
+            didCompileSomething = result.didCompileSomething
         }
 
         if (javaFilesToCompile.isNotEmpty()) {
@@ -354,9 +397,15 @@ internal class JvmCompileTask(
                 javaSourceFiles = javaFilesToCompile,
                 tempRoot = tempRoot,
             )
+            didCompileSomething = true // we don't have the information for Java compilation for now
         }
+        return CompilationResult(
+            problems = allCompilerProblems,
+            didCompileSomething = didCompileSomething,
+        )
     }
 
+    context(problemReporter: ProblemReporter)
     private suspend fun compileKotlinSources(
         userSettings: CompilationUserSettings,
         isMultiplatform: Boolean,
@@ -365,7 +414,7 @@ internal class JvmCompileTask(
         sourceFiles: List<Path>,
         additionalSourceRoots: List<SourceRoot>,
         friendPaths: List<Path>,
-    ) {
+    ): CompilationResult {
         logger.debug("Compiling Kotlin/JVM sources for module '${module.userReadableName}'...")
 
         val kotlinToolchains = KotlinToolchains.loadMaybeCachedImpl(
@@ -409,6 +458,16 @@ internal class JvmCompileTask(
             friendPaths = friendPaths,
         )
 
+        val collectingMessageProcessor = CollectingProblemReporter()
+        val compilationDetectingBuildMetricsCollector = CompilationDetectingBuildMetricsCollector()
+        val openTelemetryBuildMetricsCollector = OpenTelemetryBuildMetricsCollector(openTelemetry)
+        val metricsCollector = CombiningMetricsCollector(
+            [
+                compilationDetectingBuildMetricsCollector,
+                openTelemetryBuildMetricsCollector
+            ]
+        )
+
         val kotlinCompilationResult = spanBuilder("kotlin-compilation")
             .setAmperModule(module)
             .setFragments(fragments)
@@ -416,7 +475,6 @@ internal class JvmCompileTask(
             .setListAttribute("compiler-args", compilerArgs)
             .setAttribute("compiler-version", userSettings.kotlin.compilerVersion)
             .use {
-                // TODO capture compiler errors/warnings in incremental result
                 // TODO maybe share the build session with the whole Amper build (across all JVM compile tasks)?
                 kotlinToolchains.createBuildSession().use { session ->
                     val jvmToolchain = kotlinToolchains.getToolchain<JvmPlatformToolchain>()
@@ -429,29 +487,78 @@ internal class JvmCompileTask(
                         sources = sourceFiles,
                         destinationDirectory = compiledJvmArtifact.kotlinCompilerOutputRoot,
                     ) {
-                        compilerArguments.applyArgumentStrings(compilerArgs)
+                        try {
+                            compilerArguments.applyArgumentStrings(compilerArgs)
+                        } catch (e: CompilerArgumentsParseException) {
+                            // The Build Tools API crashes in case of invalid compiler arguments instead of letting the
+                            // compiler report the error, so we catch this exception to provide a nice user error.
+                            userReadableError("Invalid compiler arguments: ${e.message}", cause = e)
+                        }
                         if (isCompilerMessageRendererAPIAvailable) {
-                            this[COMPILER_MESSAGE_RENDERER] = TerminalCompilerMessageRenderer(terminal, projectRoot.path, module)
+                            this[COMPILER_MESSAGE_RENDERER] = ProblemReportingCompilerMessageRenderer(
+                                reporter = problemReporter + collectingMessageProcessor,
+                                moduleName = module.userReadableName,
+                            )
                         }
                         if (userSettings.kotlin.compileIncrementally) {
                             this[INCREMENTAL_COMPILATION] = snapshotBasedIcConfiguration(
                                 workingDirectory = compiledJvmArtifact.kotlinIcDataDir.createDirectories(),
                                 sourcesChanges = SourcesChanges.ToBeCalculated,
                                 dependenciesSnapshotFiles = classpathSnapshots,
-                            )
+                            ) {
+                                this[ROOT_PROJECT_DIR] = projectRoot.path
+
+                                // Not the module's build dir because there is no such thing.
+                                // This is the closest we have.
+                                this[MODULE_BUILD_DIR] = buildOutputRoot.path
+
+                                // Necessary to avoid a cache hit when important compiler args change (e.g. JVM target).
+                                // Surprisingly, this is not the default!
+                                // Note: has no effect in Kotlin >= 2.4.0, but we warn users about it in the frontend
+                                this[TRACK_CONFIGURATION_INPUTS] = true
+                            }
+                        }
+                        this[BuildOperation.METRICS_COLLECTOR] = metricsCollector
+                    }
+                    spanBuilder("BTA compilation operation").use {
+                        session.executeOperation(
+                            operation = compilationOperation,
+                            executionPolicy = executionPolicy,
+                            logger = compilationLogger,
+                        ).also {
+                            openTelemetryBuildMetricsCollector.reportSpans()
                         }
                     }
-                    session.executeOperation(
-                        operation = compilationOperation,
-                        executionPolicy = executionPolicy,
-                        logger = compilationLogger,
-                    )
                 }
             }
 
-        if (kotlinCompilationResult != CompilationResult.COMPILATION_SUCCESS) {
+        if (kotlinCompilationResult != COMPILATION_SUCCESS) {
             userReadableError("Kotlin compilation failed with ${errorsCollector.errors.size} errors (see above)")
         }
+
+        return CompilationResult(
+            problems = collectingMessageProcessor.problems.map { it as CompilerBuildProblem },
+            didCompileSomething = compilationDetectingBuildMetricsCollector.didCompileSomething,
+        )
+    }
+
+    data class CompilationResult(
+        val problems: List<CompilerBuildProblem>,
+        val didCompileSomething: Boolean,
+    )
+
+    context(problemReporter: ProblemReporter)
+    private fun replayCachedCompilerBuildProblems(result: IncrementalCache.ExecutionResult) {
+        val serializedProblems = result.outputValues[JVM_COMPILER_BUILD_PROBLEMS_OUTPUT_KEY] ?: return
+        val problems = try {
+            Json.decodeFromString<List<CompilerBuildProblem>>(serializedProblems)
+        } catch (e: Exception) {
+            logger.warn("Failed to deserialize cached Kotlin compiler warnings for task '${taskName.id.value}'", e)
+            return
+        }
+        if (problems.isEmpty()) return
+
+        problems.forEach(problemReporter::reportMessage)
     }
 
     /**
@@ -476,27 +583,29 @@ internal class JvmCompileTask(
             }
         }
         return context(incrementalCache) {
-            snapshottableClasspath.mapConcurrently { entryPath ->
-                makeClasspathEntrySnapshot(
-                    entryPath = entryPath,
-                    entryMoniker = if (entryPath.isDirectory()) {
-                        // Directories are kotlin-output and java-output under a module name (in general), so we
-                        // prepend the module name to make it more recognizable
-                        "${module.userReadableName}${if (isTest) "-test" else ""}-${entryPath.name}"
-                    } else {
-                        entryPath.name
-                    },
-                    outputDir = outputDir,
-                    granularity = if (entryPath.isDirectory()) {
-                        // Directories are local modules, we want high granularity at the cost of higher snapshot size
-                        ClassSnapshotGranularity.CLASS_MEMBER_LEVEL
-                    } else {
-                        // JARs are usually external deps and change less often, so CLASS_LEVEL granularity is enough
-                        // and we can save on size
-                        ClassSnapshotGranularity.CLASS_LEVEL
-                    },
-                    logger = kotlinLogger,
-                )
+            spanBuilder("Make classpath snapshot").use {
+                snapshottableClasspath.mapConcurrently { entryPath ->
+                    makeClasspathEntrySnapshot(
+                        entryPath = entryPath,
+                        entryMoniker = if (entryPath.isDirectory()) {
+                            // Directories are kotlin-output and java-output under a module name (in general), so we
+                            // prepend the module name to make it more recognizable
+                            "${module.userReadableName}${if (isTest) "-test" else ""}-${entryPath.name}"
+                        } else {
+                            entryPath.name
+                        },
+                        outputDir = outputDir,
+                        granularity = if (entryPath.isDirectory()) {
+                            // Directories are local modules, we want high granularity at the cost of higher snapshot size
+                            ClassSnapshotGranularity.CLASS_MEMBER_LEVEL
+                        } else {
+                            // JARs are usually external deps and change less often, so CLASS_LEVEL granularity is enough
+                            // and we can save on size
+                            ClassSnapshotGranularity.CLASS_LEVEL
+                        },
+                        logger = kotlinLogger,
+                    )
+                }
             }
         }
     }
@@ -594,11 +703,11 @@ internal class JvmCompileTask(
 
         val exitCode = withJavaArgFile(tempRoot, plainJavacArgs) { argsFile ->
             val result = javacSpanBuilder(plainJavacArgs, jdk, incremental = false).use { span ->
-                processRunner.runProcessAndGetOutput(
+                processRunner.runProcess(
                     workingDir = jdk.homeDir,
-                    command = listOf(jdk.javacExecutable.pathString, "@${argsFile.pathString}"),
+                    command = [jdk.javacExecutable.pathString, "@${argsFile.pathString}"],
                     span = span,
-                    outputListener = LoggingProcessOutputListener(logger),
+                    outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger)),
                 )
             }
             result.exitCode

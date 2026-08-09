@@ -7,14 +7,14 @@ package org.jetbrains.amper.tasks
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.CliReportingMavenResolver
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.KotlinCompilationType
-import org.jetbrains.amper.compilation.KotlinNativeCompiler
 import org.jetbrains.amper.compilation.KotlinUserSettings
+import org.jetbrains.amper.compilation.compiler.downloadKotlinCompiler
 import org.jetbrains.amper.compilation.downloadCompilerPlugins
 import org.jetbrains.amper.compilation.downloadNativeCompiler
 import org.jetbrains.amper.compilation.kotlinMetadataCompilerArgs
@@ -22,7 +22,6 @@ import org.jetbrains.amper.compilation.kotlinModuleName
 import org.jetbrains.amper.compilation.kotlinNativeCompilerArgs
 import org.jetbrains.amper.compilation.serializableKotlinSettings
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.engine.BuildTask
@@ -38,36 +37,39 @@ import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toR
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencyNode
 import org.jetbrains.amper.frontend.dr.resolver.flow.toPlatform
 import org.jetbrains.amper.frontend.dr.resolver.flow.toResolutionPlatform
-import org.jetbrains.amper.frontend.dr.resolver.native.KonanDistribution
-import org.jetbrains.amper.frontend.dr.resolver.native.commonizedKlibs
-import org.jetbrains.amper.frontend.dr.resolver.native.compilerPlatforms
-import org.jetbrains.amper.frontend.dr.resolver.native.stdlibDir
 import org.jetbrains.amper.frontend.friends
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.kotlin.native.KonanDistribution
+import org.jetbrains.amper.kotlin.native.asCommonizerTarget
+import org.jetbrains.amper.kotlin.native.librariesForMetadataCompilation
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.LoggingProcessOutputListener
-import org.jetbrains.amper.processes.runJava
+import org.jetbrains.amper.stdlib.io.path.clean
+import org.jetbrains.amper.stdlib.io.path.isEmptyDirectory
+import org.jetbrains.amper.stdlib.io.path.listDirectoryEntriesIfExistsOrEmpty
 import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
 import org.jetbrains.amper.tasks.artifacts.KotlinJavaSourceDirArtifact
 import org.jetbrains.amper.tasks.artifacts.Selectors
 import org.jetbrains.amper.tasks.artifacts.api.Quantifier
+import org.jetbrains.amper.tasks.metadata.sourceSetName
+import org.jetbrains.amper.tasks.native.CommonizeCInteropKlibsTask
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
-import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.io.path.Path
+import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.extension
 import kotlin.io.path.isDirectory
+import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.pathString
 import kotlin.io.path.walk
+import kotlin.io.path.writeText
 
 internal class MetadataCompileTask(
     override val taskName: TaskName,
@@ -84,8 +86,6 @@ internal class MetadataCompileTask(
     private val processRunner: ProcessRunner,
 ): ArtifactTaskBase(), BuildTask {
 
-    // todo (AB) : [AMPER-721] What is about build type for native metadata compilation.
-    //  KGP provides option `-g` that is equivalent to DEBUG
     override val buildType: BuildType get() = BuildType.Debug
     override val platform: Platform = Platform.COMMON
     override val isTest: Boolean = fragment.isTest
@@ -109,7 +109,8 @@ internal class MetadataCompileTask(
      * - metadata compilation result of all same-module fragments refining this one (dependsOn closure)
      * - commonized cinterop sources of all target platforms
      */
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): Result {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): Result {
         checkFragment()
 
         val kotlinSettings = fragment.serializableKotlinSettings()
@@ -120,7 +121,7 @@ internal class MetadataCompileTask(
         val mavenClasspath = resolvedGraph.root.children.filter {
             it is ModuleDependencyNode
                     && it.isForTests == isTest
-                    && it.resolutionConfig.platforms == fragment.platforms.mapNotNull { it.toResolutionPlatform() }.toSet()
+                    && it.resolutionConfig.platforms == fragmentPlatforms
                     && it.resolutionConfig.scope == ResolutionScope.COMPILE
         }.let {
             it.singleOrNull() as? ModuleDependencyNode
@@ -130,16 +131,34 @@ internal class MetadataCompileTask(
         val localDependencies = dependenciesResult.filterIsInstance<Result>()
 
         // includes this module's fragment dependencies and other source fragment deps from other local modules
-        val localClasspath = localDependencies.mapNotNull {
-            it.metadataOutputRoot.takeIf { !it.isEmptyDirectory() }
-        }
+        val localClasspath = localDependencies
+            // The fragments of this module go first, so that its own declarations take precedence over the ones of
+            // its dependencies, and the fragments of every dependency module stay grouped together in the order the
+            // modules come from the dependency graph. Only fragments of the same module are related to each other,
+            // and those are the ones that must be ordered from the most specific one to the most general one.
+            .groupBy { it.module }
+            .entries
+            .sortedByDescending { it.key == module }
+            .flatMap { entry -> entry.value.sortedFromMostSpecificFragment { it.fragment } }
+            .mapNotNull { it.metadataOutputRoot.takeIf { !it.isEmptyDirectory() } }
 
-        val fragmentClasspath = localClasspath + mavenClasspath.dependencyPaths()
+        val cinteropDependencies = dependenciesResult.filterIsInstance<CommonizeCInteropKlibsTask.Result>()
+            .mapNotNull {
+                val commonizedCInterops = it.path.listDirectoryEntriesIfExistsOrEmpty().associateBy { it.fileName.toString() }
+                val commonizerTarget = fragment.platforms.asCommonizerTarget()
+                val commonizedCinteropsDir = commonizedCInterops[commonizerTarget.dirName]
+                commonizedCinteropsDir?.listDirectoryEntries()
+            }.flatten()
+
+        val fragmentClasspath = localClasspath + cinteropDependencies + mavenClasspath.dependencyPaths()
 
         val refinesPaths = fragment
             .allFragmentDependencies(dependencyType = FragmentDependencyType.REFINE)
+            // a fragment refined via several paths at once (a diamond in the hierarchy) is reported once per path
+            .distinct()
+            .asIterable()
+            .sortedFromMostSpecificFragment { it }
             .map { localDependencies.findMetadataResultForFragment(it).metadataOutputRoot }
-            .toList()
 
         // todo (AB) : [AMPER-721] This is a closed party, friends are not invited I am afraid.
         //  Test fragments are also not invited, neither are single-platform fragments (check if friends parameter is needed here)
@@ -155,10 +174,7 @@ internal class MetadataCompileTask(
         }
     }
 
-    fun Path.isEmptyDirectory(): Boolean {
-        return isDirectory() && Files.newDirectoryStream(this).use { it.none() }
-    }
-
+    context(_: ProblemReporter)
     private suspend fun compileCommonMetadata(
         fragmentClasspath: List<Path>,
         refinesPaths: List<Path>,
@@ -179,7 +195,7 @@ internal class MetadataCompileTask(
         val inputFiles = sourceDirs + fragmentClasspath + refinesPaths + friendPaths
 
         incrementalCache.execute(taskName.id.value, inputValues, inputFiles) {
-            cleanDirectory(taskOutputRoot.path)
+            taskOutputRoot.path.clean()
 
             val existingSourceDirs = sourceDirs.filter { it.exists() }
             if (existingSourceDirs.isNotEmpty()) {
@@ -219,6 +235,7 @@ internal class MetadataCompileTask(
                     "${f.name} of this fragment ${module.userReadableName}:${fragment.name}. Actual results: " +
                     map { "${it.module.userReadableName}:${it.fragment.name}" })
 
+    context(_: ProblemReporter)
     private suspend fun compileNativeSharedSources(
         kotlinUserSettings: KotlinUserSettings,
         sourceDirectories: List<Path>,
@@ -229,18 +246,27 @@ internal class MetadataCompileTask(
         fragmentPlatforms: Set<ResolutionPlatform>,
         jdk: Jdk,
     ) {
+        // In Kotlin >= 2.2, we need to list all source files (not just dirs), and konanc only accepts *.kt entries.
+        // Any other file lying around in the source directories (.DS_Store, .gitkeep, notes...) would be rejected
+        // with "source entry is not a Kotlin file", so we must filter them out.
         val kotlinSourceFiles = sourceDirectories.flatMap { it.walk() }.filter { it.extension == "kt" }.toList()
         if (kotlinSourceFiles.isEmpty()) {
             return
         }
 
         val nativeCompiler = downloadNativeCompiler(kotlinUserSettings.compilerVersion, userCacheRoot, jdkProvider)
-        val commonizedKlibs = commonizedKlibs(nativeCompiler, fragmentPlatforms, kotlinUserSettings)
+        val commonizedKlibs = nativeCompiler.konanDistribution.librariesForMetadataCompilation(fragmentPlatforms)
 
         val compilerPlugins = kotlinArtifactsDownloader.downloadCompilerPlugins(
             plugins = kotlinUserSettings.compilerPlugins,
             repositories = module.mavenResolveRepositories.map { it.toRepository() },
         )
+
+        // This manifest file clears 'native_targets' in the resulting klib manifest (see kotlinNativeCompilerArgs).
+        // It must not live under taskOutputRoot: with '-nopack', that directory *is* the resulting klib.
+        val manifest = tempRoot.path.createDirectories()
+            .resolve("${module.userReadableName}-${fragment.name}-inputManifest")
+            .also { it.writeText("native_targets=\n") }
 
         val compilerArgs = kotlinNativeCompilerArgs(
             buildType = buildType,
@@ -250,7 +276,7 @@ internal class MetadataCompileTask(
             libraryPaths = commonizedKlibs + classpath,
             exportedLibraryPaths = [],
             fragments = [fragment],
-            sourceFiles = sourceDirectories.flatMap { it.walk() }.toList(),
+            sourceFiles = kotlinSourceFiles,
             additionalSourceRoots = additionalSourceRoots,
             binaryOptions = emptyMap(),
             outputPath = taskOutputRoot.path,
@@ -258,6 +284,7 @@ internal class MetadataCompileTask(
             include = null,
             fragmentPlatforms = fragmentPlatforms.map { it.toPlatform() }.toSet(),
             refinesPaths = refinesPaths,
+            metadataManifestFile = manifest,
         )
 
         spanBuilder("kotlin-native-metadata-compilation")
@@ -271,29 +298,11 @@ internal class MetadataCompileTask(
             }
     }
 
-    private fun commonizedKlibs(
-        nativeCompiler: KotlinNativeCompiler,
+    private fun KonanDistribution.librariesForMetadataCompilation(
         fragmentPlatforms: Set<ResolutionPlatform>,
-        kotlinUserSettings: KotlinUserSettings,
-    ): List<Path> {
-        // Starting with 2.2.20,
-        // the kotlin-stdlib metadata JSON descriptor doesn't map common sourceSet to nativeApiElements variant.
-        // This way dependency on kotlin-stdlib is not resolved if at least one target platform is native.
-        // Fortunately, the commonMain metadata of kotlin-stdlib is shipped as a prebuilt klib with K/Native compiler.
-        // todo (AB) common sourceSet of kotlin-stdlib is still resolved for Native+non-native set of platforms
-        //  (check that this is expected, maybe it shouldn't and kotlin-stdlib metadata should be taken from platform commonizer output in this case)
-        val konanDistribution = KonanDistribution(nativeCompiler.kotlinNativeHome)
+    ): List<Path> = librariesForMetadataCompilation(fragmentPlatforms.map { it.toPlatform() }.asCommonizerTarget())
 
-        val commonizedKlibs = buildList {
-            add(konanDistribution.stdlibDir)
-            addAll(konanDistribution.commonizedKlibs(fragmentPlatforms.map { it.toPlatform() }, kotlinUserSettings))
-        }
-        return commonizedKlibs
-    }
-
-    private fun KonanDistribution.commonizedKlibs(platforms: List<Platform>, kotlinUserSettings: KotlinUserSettings) =
-        commonizedKlibs(platforms, kotlinUserSettings.compilerVersion)
-
+    context(_: ProblemReporter)
     private suspend fun compileCommonSources(
         jdk: Jdk,
         kotlinUserSettings: KotlinUserSettings,
@@ -304,32 +313,32 @@ internal class MetadataCompileTask(
         refinesPaths: List<Path>,
         fragmentPlatforms: Set<ResolutionPlatform>,
     ) {
+        // In Kotlin >= 2.2, we need to list all source files (not just dirs), and the metadata compiler only accepts
+        // *.kt entries. Any other file lying around in the source directories (.DS_Store, .gitkeep, notes...) would be
+        // rejected with "source entry is not a Kotlin file", so we must filter them out.
         val kotlinSourceFiles = sourceDirectories.flatMap { it.walk() }.filter { it.extension == "kt" }.toList()
         if (kotlinSourceFiles.isEmpty()) {
             return
         }
 
         val nativeCompiler = downloadNativeCompiler(kotlinUserSettings.compilerVersion, userCacheRoot, jdkProvider)
-        val commonizedKlibs = commonizedKlibs(nativeCompiler, fragmentPlatforms, kotlinUserSettings)
+        val commonizedKlibs = nativeCompiler.konanDistribution.librariesForMetadataCompilation(fragmentPlatforms)
 
-        val compilerJars = kotlinArtifactsDownloader.downloadKotlinCompilerEmbeddable(
-            version = kotlinUserSettings.compilerVersion,
-        )
+        val kotlinCompiler = kotlinArtifactsDownloader.downloadKotlinCompiler(kotlinUserSettings.compilerVersion, jdk)
         val compilerPlugins = kotlinArtifactsDownloader.downloadCompilerPlugins(
             plugins = kotlinUserSettings.compilerPlugins,
             repositories = module.mavenResolveRepositories.map { it.toRepository() },
         )
         val compilerArgs = kotlinMetadataCompilerArgs(
             kotlinUserSettings = kotlinUserSettings,
-            moduleName = module.kotlinModuleName(isTest),
+            moduleName = "${module.kotlinModuleName(isTest)}_${fragment.sourceSetName()}",
             classpath = commonizedKlibs + classpath,
             compilerPlugins = compilerPlugins,
             outputPath = taskOutputRoot.path,
             friendPaths = friendPaths,
             refinesPaths = refinesPaths,
             fragments = listOf(fragment),
-            // in Kotlin >= 2.2, we need to list all source files (not just dirs)
-            sourceFiles = sourceDirectories.flatMap { it.walk() }.toList(),
+            sourceFiles = kotlinSourceFiles,
             additionalSourceRoots = additionalSourceRoots,
             fragmentPlatforms = fragmentPlatforms,
         )
@@ -340,22 +349,19 @@ internal class MetadataCompileTask(
             .setListAttribute("compiler-args", compilerArgs)
             .use {
                 logger.infoNoConsole("Compiling Kotlin metadata for module '${module.userReadableName}'...")
-                val result = processRunner.runJava(
-                    jdk = jdk,
-                    workingDir = Path("."),
-                    mainClass = "org.jetbrains.kotlin.cli.metadata.KotlinMetadataCompiler",
-                    classpath = compilerJars,
-                    programArgs = compilerArgs,
-                    argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
-                    outputListener = LoggingProcessOutputListener(logger),
-                )
+                val result = context(processRunner) {
+                    kotlinCompiler.compileMetadata(
+                        compilerArgs = compilerArgs,
+                        argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
+                    )
+                }
                 if (result.exitCode != 0) {
                     userReadableError("Kotlin metadata compilation failed (see errors above)")
                 }
             }
     }
 
-    // todo (AB) : [AMPER-721] Add commonized cinterop Klibs as an input of native metadata compilation.
+    context(_: ProblemReporter)
     private suspend fun compileNativeMetadata(
         fragmentClasspath: List<Path>,
         refinesPaths: List<Path>,
@@ -376,7 +382,7 @@ internal class MetadataCompileTask(
         val inputFiles = sourceDirs + fragmentClasspath + refinesPaths + friendPaths
 
         incrementalCache.execute(taskName.id.value, inputValues, inputFiles) {
-            cleanDirectory(taskOutputRoot.path)
+            taskOutputRoot.path.clean()
 
             val existingSourceDirs = sourceDirs.filter { it.exists() }
             if (existingSourceDirs.isNotEmpty()) {
@@ -421,4 +427,34 @@ internal class MetadataCompileTask(
     ) : TaskResult
 
     private val logger = LoggerFactory.getLogger(javaClass)
+}
+
+/**
+ * Returns these elements ordered from the most specific fragment to the most general one, so that a root fragment
+ * (`common`) comes last. The fragment of each element is taken with [fragmentOf].
+ *
+ * This is only meaningful for fragments of a single module: fragments of different modules never refine each other,
+ * so there is nothing to order between them.
+ *
+ * Specificity is defined by the position of a fragment in the refinement hierarchy: the more fragments a fragment
+ * refines (transitively), the more specific it is. Since a fragment always refines strictly more fragments than any
+ * fragment it refines, this puts every fragment before the ones it refines, even when the hierarchy is not a plain
+ * chain. That's what makes the compiler pick an `actual` declaration from a refining fragment over the `expect` one
+ * it actualizes, instead of the other way around.
+ *
+ * Equally specific fragments are unrelated, they are ordered by name so that the result is deterministic.
+ *
+ * See a similar function for sorting sourceSets of external dependencies
+ * [MavenDependencyImpl.sortFromMostSpecificSourceSet]
+ */
+private fun <T> Iterable<T>.sortedFromMostSpecificFragment(fragmentOf: (T) -> Fragment): List<T> {
+    val refinedFragmentsCounts = mutableMapOf<Fragment, Int>()
+    // the refinement hierarchy of a fragment is walked once, and not on every comparison
+    fun refinedFragmentsCount(fragment: Fragment) = refinedFragmentsCounts.getOrPut(fragment) {
+        fragment.allFragmentDependencies(dependencyType = FragmentDependencyType.REFINE).count()
+    }
+    return sortedWith(
+        compareByDescending<T> { refinedFragmentsCount(fragmentOf(it)) }
+            .thenBy { fragmentOf(it).name }
+    )
 }

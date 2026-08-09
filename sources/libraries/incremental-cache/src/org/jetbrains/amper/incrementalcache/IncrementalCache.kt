@@ -9,8 +9,8 @@ package org.jetbrains.amper.incrementalcache
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.Tracer
-import kotlinx.coroutines.sync.Mutex
-import org.jetbrains.amper.concurrency.withReentrantLock
+import org.jetbrains.amper.concurrency.FineGrainedFileMutexGroup
+import org.jetbrains.amper.concurrency.withDoubleLock
 import org.jetbrains.amper.incrementalcache.DynamicInputsTracker.Companion.withDynamicInputsTracker
 import org.jetbrains.amper.incrementalcache.IncrementalCache.Change.ChangeType
 import org.jetbrains.amper.telemetry.setListAttribute
@@ -19,9 +19,7 @@ import org.jetbrains.amper.telemetry.use
 import org.slf4j.LoggerFactory
 import java.nio.channels.FileChannel
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
@@ -106,7 +104,7 @@ class IncrementalCache(
 
             // Prevent parallel execution of this 'id' from this or other processes,
             // tracked by a lock on the state file
-            withLock(key, stateFile) { stateFileChannel ->
+            withLock(stateFile) { stateFileChannel ->
                 val cachedState = tracer.spanBuilder("inc: get-cached-state").use {
                     getCachedState(stateFile, stateFileChannel, inputValues, inputFiles)
                 }
@@ -124,7 +122,11 @@ class IncrementalCache(
                     DynamicInputsTracker.getCurrentTracker()?.addFrom(cachedState.state.dynamicInputs)
 
                     span.addResult(existingResult, cachedState.state.dynamicInputs)
-                    return@withLock IncrementalExecutionResult(existingResult, emptyList())
+                    return@withLock IncrementalExecutionResult(
+                        executionResult = existingResult,
+                        changes = [],
+                        loadedFromCache = true,
+                    )
                 } else {
                     span.setAttribute("status", "requires-building")
                     span.setAttribute("forceRecalculation", "$forceRecalculation")
@@ -161,11 +163,15 @@ class IncrementalCache(
                 }
                 val outputFilesChanges = oldOutputFilesState compare newOutputFilesState
 
-                val dynamicInputsChanges = cachedState?.state?.dynamicInputs?.changes() ?: emptyList()
+                val dynamicInputsChanges = cachedState?.state?.dynamicInputs?.changes() ?: []
 
                 val changes = outputFilesChanges + dynamicInputsChanges
 
-                return@withLock IncrementalExecutionResult(result, changes).also {
+                return@withLock IncrementalExecutionResult(
+                    executionResult = result,
+                    changes = changes,
+                    loadedFromCache = false,
+                ).also {
                     logger.debug("[inc] '$key' changes: {}", changes.joinToString { "'${it.path}' ${it.type}" })
                 }
             }
@@ -350,6 +356,10 @@ class IncrementalCache(
     data class IncrementalExecutionResult(
         private val executionResult: ExecutionResult,
         val changes: List<Change>,
+        /**
+         * `true` if the result was loaded from the cache, `false` if execution was performed.
+         */
+        val loadedFromCache: Boolean,
     ): ExecutionResult(
         executionResult.outputFiles,
         executionResult.outputValues,
@@ -400,19 +410,16 @@ class IncrementalCache(
     companion object {
         private val logger = LoggerFactory.getLogger(IncrementalCache::class.java)
 
-        private val executeOnChangedLocks = ConcurrentHashMap<String, Mutex>()
+        // Important: we must not use a StripedFileMutexGroup here, because we have lots of cases of nested incremental
+        // cache blocks, and this could lead to unfortunate deadlocks if we're unlucky on the stripes.
+        // So far we've lived fine with a fine-grained but memory-unbounded approach. We can revisit the approach if
+        // memory turns out to be a problem (having 10k modules would multiply greatly the number of locks in the map).
+        private val fileMutexGroup = FineGrainedFileMutexGroup()
 
-        private suspend fun <R> withLock(id: String, stateFile: Path, block: suspend (FileChannel) -> R): R {
-            val mutex = executeOnChangedLocks.computeIfAbsent(id) { Mutex() }
-            return mutex.withReentrantLock {
-                FileChannel.open(stateFile, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.CREATE)
-                    .use { fileChannel ->
-                        fileChannel.lock().use {
-                            block(fileChannel)
-                        }
-                    }
+        private suspend fun <R> withLock(stateFile: Path, block: suspend (FileChannel) -> R): R =
+            fileMutexGroup.withDoubleLock(stateFile) { channel ->
+                block(channel)
             }
-        }
     }
 }
 

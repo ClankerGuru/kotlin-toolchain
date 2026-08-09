@@ -12,6 +12,7 @@ import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jar.JarConfig
 import org.jetbrains.amper.jar.ZipInput
 import org.jetbrains.amper.jvm.findEffectiveJvmMainClass
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.tasks.AbstractJarTask
 import org.jetbrains.amper.tasks.ClasspathProvider
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -42,6 +43,7 @@ class JvmClassesJarTask(
         }
     }
 
+    context(_: ProblemReporter)
     override suspend fun assembleInputDirs(dependenciesResult: List<TaskResult>): List<ZipInput> {
         val compileTaskResults = dependenciesResult.filterIsInstance<JvmCompileTask.Result>()
         require(compileTaskResults.isNotEmpty()) {
@@ -72,10 +74,11 @@ class JvmClassesJarTask(
         return module.fragments.filter { it.isTest == isTest }.findEffectiveJvmMainClass()
     }
 
-    override fun createResult(jarPath: Path): AbstractJarTask.Result = Result(jarPath, module)
+    override fun createResult(jarPath: Path): AbstractJarTask.Result = Result(jarPath, platform, module)
 
     class Result(
         jarPath: Path,
+        val platform: Platform,
         val module: AmperModule,
     ) : AbstractJarTask.Result(jarPath), ClasspathProvider {
         override val runtimeClasspath: List<Path>

@@ -9,10 +9,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.jetbrains.amper.processes.ProcessInput
-import org.jetbrains.amper.processes.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
+import org.jetbrains.amper.processes.output.ProcessOutputListener
 import org.jetbrains.amper.processes.ProcessResult
 import org.jetbrains.amper.processes.runProcess
-import org.jetbrains.amper.processes.runProcessAndCaptureOutput
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.test.Dirs
@@ -124,7 +124,7 @@ class AndroidTools(
     ): ProcessResult = runAndroidSdkProcess(
         executable = findCmdlineToolScript("sdkmanager"),
         args = args,
-        outputListener = outputListener
+        outputListener = outputListener,
     )
 
     /**
@@ -155,7 +155,7 @@ class AndroidTools(
         // Note: this modifies .knownPackages, which might be important for caching
         avdmanager(
             "create", "avd", "-n", name, "-k", "system-images;android-$apiLevel;$variant;$arch",
-            input = ProcessInput.Text("no\n"), // Do you wish to create a custom hardware profile? [no]
+            input = ProcessInput.text("no\n"), // Do you wish to create a custom hardware profile? [no]
         ).checkExitCodeIsZero()
     }
 
@@ -167,7 +167,7 @@ class AndroidTools(
         .lines()
         .filter { it.isNotBlank() }
 
-    private suspend fun avdmanager(vararg args: String, input: ProcessInput = ProcessInput.Empty): ProcessResult =
+    private suspend fun avdmanager(vararg args: String, input: ProcessInput = ProcessInput.Empty): ProcessResult.WithOutputs =
         runAndroidSdkProcess(
             executable = findCmdlineToolScript("avdmanager"),
             *args,
@@ -252,7 +252,7 @@ class AndroidTools(
                 ),
             ),
             // we can't ignore stdout because some startup errors are printed there (e.g. absence of window)
-            outputListener = PrefixPrintOutputListener("emulator"),
+            outputMode = ProcessOutputMode.listen(PrefixPrintOutputListener("emulator")),
         )
     }
 
@@ -289,7 +289,7 @@ class AndroidTools(
     suspend fun adb(
         vararg command: String,
         outputListener: ProcessOutputListener = ProcessOutputListener.NOOP,
-    ): ProcessResult {
+    ): ProcessResult.WithOutputs {
         if (!shutdownHookRegistered && killAdbOnExit) {
             registerAdbShutdownOnExit()
         }
@@ -312,11 +312,11 @@ class AndroidTools(
         vararg args: String,
         input: ProcessInput = ProcessInput.Empty,
         outputListener: ProcessOutputListener,
-    ): ProcessResult = runProcessAndCaptureOutput(
+    ): ProcessResult.WithOutputs = runProcess(
         command = listOf(executable.pathString) + args,
         environment = environment() + mapOf("JAVA_HOME" to javaHome.pathString),
         input = input,
-        outputListener = outputListener,
+        outputMode = ProcessOutputMode.listenAndCapture(listener = outputListener),
     )
 }
 

@@ -5,12 +5,12 @@ settings@jvm:
     enabled: false  # default
     experimental:
       hotReload:
-        version: 1.1.1  # default
+        version: 1.2.0  # default
     resources:
       exposedAccessors: false  # default
       nameOfResClass: Res  # default
       packageName:   # default
-    version: 1.10.3  # default
+    version: 1.11.1  # default
   java:
     annotationProcessing:
       processorOptions: {}  # default
@@ -39,13 +39,16 @@ settings@jvm:
       presets: null  # default
     allWarningsAsErrors: false  # default
     apiVersion: null  # default, from ${languageVersion}
-    compileIncrementally: true  # default
+    compileIncrementally: false  # default, based on ${version}: enabled for Kotlin compiler >= 2.4.0
     compilerPlugins: []  # default
+    dataframe:
+      enabled: false  # default
+      version: 1.0.0-Beta5  # default
     freeCompilerArgs: null  # default
     ksp:
       processorOptions: {}  # default
       processors: []  # default
-      version: 2.3.7  # default
+      version: 2.3.9  # default
     languageFeatures: null  # default
     languageVersion: null  # default
     noArg:
@@ -67,7 +70,7 @@ settings@jvm:
     serialization:
       enabled: false  # default, based on ${format}: enabled when specified
       format: null  # default
-      version: 1.10.0  # default
+      version: 1.11.0  # default
     suppressWarnings: false  # default
     verbose: false  # default
     version: 2.3.21  # default
@@ -80,6 +83,9 @@ settings@jvm:
     version: 1.18.46  # default
   publishing:
     artifactId: null  # default, from ${name}
+    checksums:
+      - md5  # default
+      - sha1  # default
     enabled: false  # default
     group: null  # default
     mavenCentral:

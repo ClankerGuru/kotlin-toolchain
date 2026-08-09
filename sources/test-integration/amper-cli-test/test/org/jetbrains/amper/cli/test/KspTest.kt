@@ -10,11 +10,9 @@ import org.jetbrains.amper.cli.test.utils.assertSomeStdoutLineContains
 import org.jetbrains.amper.cli.test.utils.assertStderrDoesNotContain
 import org.jetbrains.amper.cli.test.utils.assertStdoutContains
 import org.jetbrains.amper.cli.test.utils.runSlowTest
-import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.system.info.SystemInfo
 import org.jetbrains.amper.test.AmperCliResult
-import org.junit.jupiter.api.Disabled
 import java.nio.file.Path
 import kotlin.io.path.deleteRecursively
 import kotlin.io.path.div
@@ -259,61 +257,31 @@ class KspTest: AmperCliTestBase() {
         )
     }
 
-    // TODO Enable when Koin supports KSP2
-    @Disabled("Koin doesn't support KSP2 yet: https://github.com/InsertKoinIO/koin-annotations/issues/132")
     @Test
-    fun `ksp jvm koin`() = runSlowTest {
-        val projectRoot = testProject("ksp-jvm-koin")
-        val buildResult = runCli(projectRoot, "build")
+    fun `ksp android test-scope aar dependency`() = runSlowTest {
+        val projectRoot = testProject("ksp-android-test-aar-dependency")
+        val generatedSchemaPath = projectRoot / "generated-db-schema"
+        generatedSchemaPath.deleteRecursively()
 
-        val generatedFilesDir = buildResult.generatedFilesDir(module = "ksp-jvm-koin", fragment = "jvm")
-        generatedFilesDir.assertContainsRelativeFiles(
-            "src/ksp/kotlin/org/koin/ksp/generated/CoffeeShopModuleGencom\$sample\$koin.kt",
-            "src/ksp/kotlin/org/koin/ksp/generated/KoinMeta-1876525009.kt",
+        val buildResult = runCli(projectRoot, "build", configureAndroidHome = true)
+
+        val module = "ksp-android-test-aar-dependency"
+        buildResult.generatedFilesDir(module = module, fragment = "jvmTest").assertContainsRelativeFiles(
+            "src/ksp/kotlin/TestDatabaseConstructor.kt",
+            "src/ksp/kotlin/TestDatabase_Impl.kt",
+            "src/ksp/kotlin/TodoDao_Impl.kt",
         )
-
-        val runResult = runCli(projectRoot, "run")
-        runResult.assertSomeStdoutLineContains("Starting Koin...")
-        runResult.assertSomeStdoutLineContains("Hello, Koin!")
-        runResult.assertSomeStdoutLineContains("Heater: heating...")
-        runResult.assertSomeStdoutLineContains("CoffeeMaker: brewing...")
-    }
-
-    // TODO Enable when Koin supports KSP2
-    @Disabled("Koin doesn't support KSP2 yet: https://github.com/InsertKoinIO/koin-annotations/issues/132")
-    @Test
-    fun `ksp multiplatform koin`() = runSlowTest {
-        val kspResult = runCli(testProject("ksp-kmp-koin"), "task", ":ksp-kmp-koin:kspJvm")
-
-        kspResult.generatedFilesDir(module = "ksp-kmp-koin", fragment = "jvm").assertContainsRelativeFiles(
-            "src/ksp/kotlin/org/koin/ksp/generated/CoffeeShopModuleGencom\$sample\$koin.kt",
-            "src/ksp/kotlin/org/koin/ksp/generated/KoinMeta-1876525009.kt",
+        // The Android variant of the Room runtime is an AAR, and it is only in the test dependencies, so the
+        // extracted classes must come from the test-scope AAR transform task (see KTC-5649).
+        buildResult.generatedFilesDir(module = module, fragment = "androidTest").assertContainsRelativeFiles(
+            "src/ksp/kotlin/TestDatabaseConstructor.kt",
+            "src/ksp/kotlin/TestDatabase_Impl.kt",
+            "src/ksp/kotlin/TodoDao_Impl.kt",
         )
-
-        val os = SystemInfo.CurrentHost
-        if (os.family.isWindows) {
-            kspResult.generatedFilesDir(module = "shared", fragment = "mingwX64").assertContainsRelativeFiles(
-                "src/ksp/kotlin/org/koin/ksp/generated/CoffeeShopModuleGencom\$sample\$koin.kt",
-                "src/ksp/kotlin/org/koin/ksp/generated/KoinMeta-1876525009.kt",
-            )
-        }
-
-        if (os.family.isMac) {
-            if (os.arch == Arch.Arm64) {
-                kspResult.generatedFilesDir(module = "shared", fragment = "macosArm64")
-                    .assertContainsRelativeFiles(
-                        "src/ksp/kotlin/org/koin/ksp/generated/CoffeeShopModuleGencom\$sample\$koin.kt",
-                        "src/ksp/kotlin/org/koin/ksp/generated/KoinMeta-1876525009.kt",
-                    )
-            }
-            if (os.arch == Arch.X64) {
-                kspResult.generatedFilesDir(module = "shared", fragment = "macosX64")
-                    .assertContainsRelativeFiles(
-                        "src/ksp/kotlin/org/koin/ksp/generated/CoffeeShopModuleGencom\$sample\$koin.kt",
-                        "src/ksp/kotlin/org/koin/ksp/generated/KoinMeta-1876525009.kt",
-                    )
-            }
-        }
+        generatedSchemaPath.assertContainsRelativeFiles(
+            "android/TestDatabase/1.json",
+            "jvm/TestDatabase/1.json",
+        )
     }
 
     @Test
@@ -322,46 +290,40 @@ class KspTest: AmperCliTestBase() {
         val generatedSchemaPath = projectRoot / "shared/generated-db-schema"
         generatedSchemaPath.deleteRecursively()
 
-        // [AMPER-3957]: Should be changed back to build for all platforms
-        // AMPER-395 is fixed, but some other stuff is still broken that prevent it from being uncommented
         val buildResult = runCli(
             projectRoot,
-            "build", "--platform=jvm", /* "--platform=android", */
+            "build",
             configureAndroidHome = true,
         )
 
-        // [AMPER-3957]:
-//        buildResult.generatedFilesDir(module = "shared", fragment = "android").assertContainsRelativeFiles(
-//            "src/ksp/kotlin/AppDatabase_Impl.kt",
-//            "src/ksp/kotlin/TodoDao_Impl.kt",
-//        )
+        buildResult.generatedFilesDir(module = "shared", fragment = "android").assertContainsRelativeFiles(
+            "src/ksp/kotlin/AppDatabaseConstructor.kt",
+            "src/ksp/kotlin/AppDatabase_Impl.kt",
+            "src/ksp/kotlin/TodoDao_Impl.kt",
+        )
         buildResult.generatedFilesDir(module = "shared", fragment = "jvm").assertContainsRelativeFiles(
+            "src/ksp/kotlin/AppDatabaseConstructor.kt",
             "src/ksp/kotlin/AppDatabase_Impl.kt",
             "src/ksp/kotlin/TodoDao_Impl.kt",
         )
 
-        // TODO [KSP2_ISSUE] enable when KSP native bugs are fixed
-        // mingwX64 is not supported yet by room (despite the DR succeeding)
-        // apple targets or linuxX64 cause the following error:
-        // NullPointerException: null cannot be cast to non-null type org.jetbrains.kotlin.load.java.structure.impl.JavaClassImpl
-        // Related:
-        // https://github.com/google/ksp/issues/1823 (fix will be released with Kotlin 2.1 - KSP 2.1.0-1.0.x)
-        // https://github.com/google/ksp/issues/2112 (should be fixed in 1.0.26)
-        // https://github.com/google/ksp/issues/885#issuecomment-1933378627
-        // https://issuetracker.google.com/issues/359279551
-
-//        if (DefaultSystemInfo.detect().family.isMac) {
-//            buildResult.generatedFilesDir(module = "shared", fragment = "iosSimulatorArm64").assertContainsRelativeFiles(
-//                "src/ksp/kotlin/AppDatabase_Impl.kt",
-//                "src/ksp/kotlin/TodoDao_Impl.kt",
-//            )
-//        }
-
-        generatedSchemaPath.assertContainsRelativeFiles(
-            // [AMPER-3957]:
-//            "android/AppDatabase/1.json",
-            "jvm/AppDatabase/1.json",
-        )
+        if (SystemInfo.CurrentHost.family.isMac) {
+            buildResult.generatedFilesDir(module = "shared", fragment = "iosSimulatorArm64").assertContainsRelativeFiles(
+                "src/ksp/kotlin/AppDatabaseConstructor.kt",
+                "src/ksp/kotlin/AppDatabase_Impl.kt",
+                "src/ksp/kotlin/TodoDao_Impl.kt",
+            )
+            generatedSchemaPath.assertContainsRelativeFiles(
+                "android/AppDatabase/1.json",
+                "ios/AppDatabase/1.json",
+                "jvm/AppDatabase/1.json",
+            )
+        } else {
+            generatedSchemaPath.assertContainsRelativeFiles(
+                "android/AppDatabase/1.json",
+                "jvm/AppDatabase/1.json",
+            )
+        }
     }
 
     private fun AmperCliResult.generatedFilesDir(module: String, fragment: String): Path =

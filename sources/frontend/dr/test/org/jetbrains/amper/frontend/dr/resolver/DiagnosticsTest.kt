@@ -64,6 +64,7 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
                 if (!assertDependencyError(node, "org.jetbrains.compose.foundation", "foundation")
                     && !assertDependencyError(node, "org.jetbrains.compose.ui", "ui")
                     && !assertDependencyError(node, "org.jetbrains.compose.runtime", "runtime")
+                    && !assertDependencyError(node, "org.jetbrains.compose.components", "components-resources")
                     && !assertDependencyError(node, "org.jetbrains.kotlinx", "kotlinx-serialization-core")
                 ) {
                     node.verifyOwnMessages()
@@ -81,13 +82,13 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
         val buildProblems = diagnosticsReporter.problems
 
         /**
-         * This magic number 16 (4*4) appears because we are diagnosing each fragment (4 fragments total),
-         * and each fragment contains 4 incorrect dependencies.
+         * This magic number 20 (4*5) appears because we are diagnosing each fragment (4 fragments total),
+         * and each fragment contains 5 incorrect dependencies.
          *
          * The common fragment contains incorrect dependencies by definition in a module file.
          * More specific fragments contain incorrect dependencies because they were propagated during merge.
          */
-        assertEquals(16, buildProblems.size)
+        assertEquals(20, buildProblems.size)
 
         // Direct dependency on a built-in library,
         // A version of the library is taken from settings:compose:version in file module.yaml
@@ -107,6 +108,11 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
         checkBuiltInDependencyBuildProblem(
             buildProblems, 4,
             "org.jetbrains.compose.runtime", "runtime",
+            Path("module.yaml")
+        )
+        checkBuiltInDependencyBuildProblem(
+            buildProblems, 4,
+            "org.jetbrains.compose.components", "components-resources",
             Path("module.yaml")
         )
 
@@ -217,9 +223,9 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
              * This magic number doesn't matter on its own.
              * What matters is that all warnings are related to overridden dependencies (next check).
              */
-            assertEquals(24, buildProblems.size)
+            assertEquals(20, buildProblems.size)
 
-            val overriddenDependencyProblems = buildProblems.mapNotNull { it as? ModuleDependencyWithOverriddenVersion }
+            val overriddenDependencyProblems = buildProblems.filterIsInstance<ModuleDependencyWithOverriddenVersion>()
             assertEquals(buildProblems.size, overriddenDependencyProblems.size)
 
             val problematicDependencies = overriddenDependencyProblems.map { it.dependencyNode.key }.distinct()
@@ -285,7 +291,7 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
              */
             assertEquals(189, buildProblems.size)
 
-            val overriddenDependencyProblems = buildProblems.mapNotNull { it as? ModuleDependencyWithOverriddenVersion }
+            val overriddenDependencyProblems = buildProblems.filterIsInstance<ModuleDependencyWithOverriddenVersion>()
             assertEquals(buildProblems.size, overriddenDependencyProblems.size)
 
             val problematicDependencies = overriddenDependencyProblems.map { it.dependencyNode.key }.distinct()
@@ -393,14 +399,16 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
 
         buildProblem as ModuleDependencyWithOverriddenVersion
 
-        assertEquals(buildProblem.dependencyNode.key.name, "io.ktor:ktor-client-cio-jvm",
+        assertEquals(
+            "io.ktor:ktor-client-cio-jvm", buildProblem.dependencyNode.key.name,
             "Build problem is reported for unexpected dependency")
-        assertEquals(buildProblem.level, Level.Warning, "Unexpected build problem level")
+        assertEquals(Level.Warning, buildProblem.level, "Unexpected build problem level")
 
         assertNull(buildProblem.dependencyNode.originalVersion, "Original version should be left unspecified")
-        assertEquals(buildProblem.dependencyNode.versionFromBom, "3.0.2", "Incorrect version resolved from BOM")
-        assertEquals(buildProblem.message,
-            "Version 3.0.2 of dependency io.ktor:ktor-client-cio-jvm taken from BOM is overridden, the actual version is 3.1.2.",
+        assertEquals("3.0.2", buildProblem.dependencyNode.versionFromBom, "Incorrect version resolved from BOM")
+        assertEquals(
+            "Version `3.0.2` of dependency `io.ktor:ktor-client-cio-jvm` taken from BOM is overridden, the actual version is `3.1.2`.",
+            buildProblem.message,
             "Unexpected diagnostic message"
         )
     }
@@ -472,12 +480,12 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
         val source = buildProblem.source
         assertInstanceOf<FileWithRangesBuildProblemSource>(source)
         assertEquals(
-            LineAndColumnRange(
-                LineAndColumn(7, 14, "    version: 2.1.10"),
-                LineAndColumn(7, 20, "    version: 2.1.10"),
+            expected = LineAndColumnRange(
+                LineAndColumn(7, 14),
+                LineAndColumn(7, 20),
             ),
-            source.computeRange(),
-            "Unexpected source range for build problem. The Kotlin version value should be highlighted."
+            actual = source.computeRange(),
+            message = "Unexpected source range for build problem. The Kotlin version value should be highlighted."
         )
     }
 
@@ -527,7 +535,7 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
             if (versionLineNumber != null) {
                 assertContains(
                     buildProblem.message,
-                    "The version ${mavenDependency.version} is defined at $filePath:$versionLineNumber:$versionColumn"
+                    "The version `${mavenDependency.version}` is defined at `$filePath:$versionLineNumber:$versionColumn`"
                 )
             } else {
                 assertFalse(buildProblem.message.contains("The version ${mavenDependency.version} is defined at"))

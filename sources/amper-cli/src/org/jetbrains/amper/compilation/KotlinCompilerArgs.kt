@@ -5,7 +5,7 @@
 package org.jetbrains.amper.compilation
 
 import org.apache.maven.artifact.versioning.ComparableVersion
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.frontend.AmperModule
@@ -14,7 +14,8 @@ import org.jetbrains.amper.frontend.FragmentDependencyType
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.dr.resolver.flow.toPlatform
 import org.jetbrains.amper.frontend.isDescendantOf
-import org.jetbrains.amper.frontend.schema.KotlinVersion
+import org.jetbrains.amper.frontend.schema.kotlin.KotlinVersion
+import org.jetbrains.amper.system.info.SystemInfo
 import org.jetbrains.amper.tasks.SourceRoot
 import org.jetbrains.amper.tasks.ios.IosConventions
 import org.jetbrains.amper.tasks.wasm.WasmTarget
@@ -197,6 +198,37 @@ enum class KotlinCompilationType(val argName: String) {
 internal fun AmperModule.kotlinModuleName(isTest: Boolean) =
     if (isTest) userReadableName + "_test" else userReadableName
 
+/**
+ * Chooses the value of the Kotlin/Native compiler's `-target` option for a compilation covering [fragmentPlatforms].
+ *
+ * Leaf compilations cover a single platform, so there is nothing to choose there. Shared native (metadata)
+ * compilations cover several platforms at once, yet konanc still insists on a single `-target`. That target doesn't
+ * end up in the resulting metadata klib (see the `-manifest` handling in [kotlinNativeCompilerArgs]), but it does
+ * decide which platform libraries konanc looks for, so it has to be one that this host can actually compile for.
+ *
+ * This mirrors what KGP does for `KotlinSharedNativeCompilation`:
+ * `konanTargets.find { it.enabledOnCurrentHostForKlibCompilation(...) } ?: konanTargets.first()`.
+ * Unlike KGP we can't rely on the declaration order of the targets, because [fragmentPlatforms] is an unordered set,
+ * so the fallback picks the first platform in [Platform] declaration order to stay deterministic across runs.
+ */
+internal fun selectKotlinNativeCompilerTarget(
+    fragmentPlatforms: Set<Platform>,
+    system: SystemInfo = SystemInfo.CurrentHost,
+): Platform {
+    val candidates = fragmentPlatforms.sorted()
+    return candidates.firstOrNull { it.supportsKlibCompilationFrom(system) } ?: candidates.first()
+}
+
+/**
+ * Whether klibs for this leaf [Platform] can be compiled from a host with the given [system].
+ *
+ * Apple targets need the toolchain that only ships with Xcode, so they require a macOS host. All other native targets
+ * can be cross-compiled from any supported host.
+ * This is the equivalent of the Kotlin/Native `HostManager.isEnabled` check for Kotlin Toolchain's [Platform]s.
+ */
+private fun Platform.supportsKlibCompilationFrom(system: SystemInfo): Boolean =
+    !isDescendantOf(Platform.APPLE) || system.family.isMac
+
 context(task: BuildTask)
 internal fun kotlinNativeCompilerArgs(
     buildType: BuildType,
@@ -213,7 +245,9 @@ internal fun kotlinNativeCompilerArgs(
     compilationType: KotlinCompilationType,
     include: Path?,
     fragmentPlatforms: Set<Platform>,
-    refinesPaths: List<Path> = emptyList(),
+    friendPaths: List<Path> = [],
+    refinesPaths: List<Path> = [],
+    metadataManifestFile: Path? = null,
 ): List<String> = buildList {
     if (kotlinUserSettings.debug ?: (buildType == BuildType.Debug)) {
         add("-g")
@@ -228,12 +262,18 @@ internal fun kotlinNativeCompilerArgs(
     add("-ea")
     add("-produce=${compilationType.argName}")
 
-    // todo (AB) : [AMPER-721] This is replicated from KGP logic, though it seems to be some outdated stuff
-    //  https://jetbrains.team/p/kt/repositories/kotlin/revision/686d00ddf54aa082ed98ad87747befa04ed9168f?file=libraries%2Ftools%2Fkotlin-gradle-plugin%2Fsrc%2Fmain%2Fkotlin%2Forg%2Fjetbrains%2Fkotlin%2Fgradle%2Ftargets%2Fnative%2FKotlinNativeCompilation.kt&from-line=NEW%3A105
-    add("-target=${fragmentPlatforms.first().nameForCompiler}")
+    // This is replicated from KGP logic.
+    // Parameter 'target' is needed for single-platform compilations only and is not applicable to the multiplatform compilation,
+    // but it is left mandatory for that case as well:
+    // https://jetbrains.team/p/kt/repositories/kotlin/revision/686d00ddf54aa082ed98ad87747befa04ed9168f?file=libraries%2Ftools%2Fkotlin-gradle-plugin%2Fsrc%2Fmain%2Fkotlin%2Forg%2Fjetbrains%2Fkotlin%2Fgradle%2Ftargets%2Fnative%2FKotlinNativeCompilation.kt&from-line=NEW%3A105
+    add("-target=${selectKotlinNativeCompilerTarget(fragmentPlatforms).nameForCompiler}")
 
     if (refinesPaths.isNotEmpty()) {
         add("-Xrefines-paths=${refinesPaths.joinToString(",")}")
+    }
+
+    if (friendPaths.isNotEmpty()) {
+        add("-friend-modules=${friendPaths.joinToString(File.pathSeparator)}")
     }
 
     // TODO full module path including entire hierarchy? -Xshort-module-name)
@@ -244,6 +284,15 @@ internal fun kotlinNativeCompilerArgs(
         add("-Xshort-module-name=$moduleName")
 
         add("-Xmetadata-klib")
+
+        // The '-target' above is stamped by konanc into the 'native_targets' property of the produced klib manifest.
+        // That's wrong for a shared-native metadata klib: consumers whose target set differs reject it with
+        // "KLIB resolver: ... The target doesn't match. Expected 'X', found [Y]".
+        // Just like KGP, we overwrite 'native_targets' with an empty value via a manifest addend file.
+        // See KT-64525 "Clean-up target-related fields in manifest of klibs".
+        if (metadataManifestFile != null) {
+            add("-manifest=${metadataManifestFile.pathString}")
+        }
 
         // The following flags are ported from the KGP plugin.
         add("-no-default-libs")
@@ -304,7 +353,7 @@ internal fun kotlinNativeCompilerArgs(
         addAll(sourceFiles.map { it.pathString })
     }
 
-    // todo (AB) : [AMPER-721] Remove this logging after AMPER-721 is done
+    // todo (AB) : [AMPER-719] Remove this logging after AMPER-719 is done
     logger.debug("Native metadata compilation args: \n${joinToString(System.lineSeparator()) { it }}")
 }
 
@@ -320,7 +369,9 @@ internal fun kotlinWasmCompilerArgs(
     additionalSourceRoots: List<SourceRoot>,
     moduleName: String,
     compilationType: KotlinCompilationType,
+    buildType: BuildType?,
     include: Path?,
+    cacheDirectory: Path? = null,
 ): List<String> = buildList {
     add("-Xwasm")
     add("-Xwasm-target=wasm-${wasmTarget.name.lowercase()}")
@@ -337,7 +388,9 @@ internal fun kotlinWasmCompilerArgs(
             additionalSourceRoots,
             moduleName,
             compilationType,
+            buildType,
             include,
+            cacheDirectory,
         )
     )
 }
@@ -353,7 +406,9 @@ internal fun kotlinJsCompilerArgs(
     additionalSourceRoots: List<SourceRoot>,
     moduleName: String,
     compilationType: KotlinCompilationType,
+    buildType: BuildType?,
     include: Path?,
+    cacheDirectory: Path? = null,
 ): List<String> = buildList {
     add("-Xir-per-file")
     add("-Xir-minimized-member-names")
@@ -376,7 +431,9 @@ internal fun kotlinJsCompilerArgs(
             additionalSourceRoots,
             moduleName,
             compilationType,
+            buildType,
             include,
+            cacheDirectory,
         )
     )
 }
@@ -392,7 +449,9 @@ private fun kotlinWebCompilerArgs(
     additionalSourceRoots: List<SourceRoot>,
     moduleName: String,
     compilationType: KotlinCompilationType,
+    buildType: BuildType?,
     include: Path?,
+    cacheDirectory: Path?,
 ): List<String> = buildList {
 
     if (friendPaths.isNotEmpty()) {
@@ -413,7 +472,9 @@ private fun kotlinWebCompilerArgs(
     add("-ir-output-name")
     add(moduleName)
 
-    add("-Xir-dce")
+    if (buildType == BuildType.Release) {
+        add("-Xir-dce")
+    }
 
     // -d is after freeCompilerArgs because we don't allow overriding the output dir (it breaks task dependencies)
     // (specifying -d multiple times generates a warning, and only the last value is used)
@@ -426,6 +487,8 @@ private fun kotlinWebCompilerArgs(
     } else {
         add("-Xir-produce-klib-file")
     }
+
+    cacheDirectory?.let { add("-Xcache-directory=${it.pathString}") }
 
     add("-libraries")
     add(libraryPaths.joinToString(File.pathSeparator) { it.pathString })
@@ -490,7 +553,7 @@ internal fun kotlinMetadataCompilerArgs(
 
     addAll(sourceFiles.map { it.pathString })
 
-    // todo (AB) : [AMPER-721] Remove this logging after AMPER-721 is done
+    // todo (AB) : [AMPER-719] Remove this logging after AMPER-719 is done
     logger.debug("Common metadata compilation args: \n${joinToString(System.lineSeparator()) { it }}")
 }
 

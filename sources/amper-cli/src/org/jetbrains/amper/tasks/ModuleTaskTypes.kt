@@ -21,6 +21,13 @@ sealed class ModuleTaskTypes(
         operationMoniker = "building plugin info",
     )
 
+    // ***** Cinterop *****
+
+    data object CommonizeCinterop : ModuleTaskTypes(
+        internalName = "commonizeCinterop",
+        operationMoniker = "commonizing cinterop definitions",
+    )
+
     // ***** iOS *****
 
     data object ManageXCodeProject : ModuleTaskTypes(
@@ -45,5 +52,10 @@ sealed class ModuleTaskTypes(
     ) : ModuleTaskTypes(
         internalName = "publishTo${repositoryId.doCapitalize()}",
         operationMoniker = "publishing to `$repositoryId`",
+    )
+
+    data object AssembleAllMetadata: ModuleTaskTypes(
+        internalName = "assembleMetadata",
+        operationMoniker = "assembling all metadata",
     )
 }

@@ -41,18 +41,17 @@ import org.jetbrains.amper.frontend.BomDependency
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.frontend.RepositoriesModulePart
+import org.jetbrains.amper.frontend.ResolutionRepository
 import org.jetbrains.amper.frontend.allFragmentDependencies
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.resolveProjectDependencies
 import org.jetbrains.amper.frontend.dr.resolver.flow.Classpath
 import org.jetbrains.amper.frontend.dr.resolver.flow.toResolutionPlatform
-import org.jetbrains.amper.frontend.fragmentsTargeting
+import org.jetbrains.amper.frontend.fragmentsToDependOnFromOtherModuleFragmentWith
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.incrementalcache.ResultWithSerializable
 import org.jetbrains.amper.incrementalcache.execute
-import org.jetbrains.amper.mavencentral.MavenCentralDefaultConfiguration
 import org.jetbrains.amper.telemetry.use
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
@@ -299,12 +298,6 @@ class ModuleDependencies private constructor(
     }
 
     companion object {
-
-        private val defaultRepositories = listOf(
-            MavenCentralDefaultConfiguration.url,
-            "https://maven.google.com/",
-        )
-
         // todo (AB): [AMPER-4905] it's not very good to have long-running statics in IDE plugin
         //  (it might be moved to Context resolution cache instead)
         private val alreadyReportedHttpRepositories = ConcurrentHashMap<String, Boolean>()
@@ -710,8 +703,6 @@ class ModuleDependencies private constructor(
          */
         fun Fragment.getSymbolsVisibilityFragmentsDependencies(
             moduleDependencies: ModuleDependencies,
-            isTest: Boolean,
-            platforms: Set<Platform>,
         ): Sequence<Fragment> {
             if (module != moduleDependencies.module)
                 error("Given fragment $name belongs to module ${module.userReadableName}, " +
@@ -719,7 +710,7 @@ class ModuleDependencies private constructor(
 
             val otherModules = moduleDependencies.getSymbolsVisibilityDependentAmperModules(isTest, platforms).toSet()
             return allFragmentDependencies() +
-                    otherModules.flatMap { module -> module.fragmentsTargeting(platforms, isTest = isTest) }
+                    otherModules.flatMap { module -> module.fragmentsToDependOnFromOtherModuleFragmentWith(platforms) }
         }
 
         /**
@@ -799,21 +790,14 @@ class ModuleDependencies private constructor(
             return acceptedRepositories
         }
 
-        private fun AmperModule.resolvableRepositories(): List<Repository> =
-            parts
-                .filterIsInstance<RepositoriesModulePart>()
-                .firstOrNull()
-                ?.mavenRepositories
-                ?.filter { it.resolve }
-                ?.map { it.toRepository() }
-                ?: defaultRepositories.map { it.toRepository() }
+        private fun AmperModule.resolvableRepositories() = mavenResolveRepositories.map { it.toRepository() }
 
-        fun RepositoriesModulePart.Repository.toRepository() = when {
+        fun ResolutionRepository.toRepository() = when {
             this.url == SpecialMavenLocalUrl -> MavenLocal
-            else -> MavenRepository(url, userName, password)
+            else -> MavenRepository(url = url, userName = credentials?.userName, password = credentials?.password)
         }
 
-        internal fun String.toRepository() = RepositoriesModulePart.Repository(this, this).toRepository()
+        internal fun String.toRepository() = ResolutionRepository(this, this).toRepository()
     }
 }
 

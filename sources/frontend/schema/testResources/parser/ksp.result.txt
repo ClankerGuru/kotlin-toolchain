@@ -13,10 +13,11 @@ Fragments:
       android: {
         applicationId: <default> com.jetbrains.sample.app
         namespace: com.jetbrains.sample.app
-        targetSdk: <default> 36
+        targetSdk: <default> 37
       }
       kotlin: {
         apiVersion: <default> null
+        compileIncrementally: <default> false
         ksp: {
           processorOptions: {
             "room.schemaLocation": ./generated-db-schema
@@ -50,10 +51,11 @@ Fragments:
       android: {
         applicationId: <default> com.jetbrains.sample.app
         namespace: com.jetbrains.sample.app
-        targetSdk: <default> 36
+        targetSdk: <default> 37
       }
       kotlin: {
         apiVersion: <default> null
+        compileIncrementally: <default> false
         ksp: {
           processorOptions: {
             "room.schemaLocation": ./generated-db-schema
@@ -80,16 +82,8 @@ Artifacts:
   [android]
     Fragments:
       test
-Repositories:
+Repositories for resolution:
   - id: mavenCentral
     url: https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
-    publish: false
-    resolve: true
-    username: null
-    password: null
   - id: mavenGoogle
     url: https://maven.google.com
-    publish: false
-    resolve: true
-    username: null
-    password: null

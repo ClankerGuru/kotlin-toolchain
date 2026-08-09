@@ -14,6 +14,8 @@ apply:
 
 dependencies:
   - //sources/libraries/concurrency
+  - //sources/libraries/gradle-module-metadata
+  - //sources/libraries/kotlin-project-structure-metadata
   - //sources/libraries/nio-filechannels
   - //sources/libraries/maven-central-configuration
   - //sources/libraries/system-info

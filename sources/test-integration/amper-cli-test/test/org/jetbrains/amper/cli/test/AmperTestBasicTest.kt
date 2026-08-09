@@ -133,6 +133,17 @@ class AmperTestBasicTest : AmperCliTestBase() {
         result.assertStdoutContains("my-test-2")
     }
 
+    // This ensures we're not tempted to force the XMLOutputFactoru inside our own test framework
+    @Test
+    fun                                                                                                                                                                                                                                             `jvm test with custom XMLOutputFactory`() = runSlowTest {
+        val projectRoot = testProject("jvm-test-custom-xml-factory")
+        val result = runCli(projectDir = projectRoot, "test")
+
+        val xmlReport = result.buildDir.resolve("reports/jvm-test-custom-xml-factory/jvm/TEST-junit-jupiter.xml")
+            .readText()
+        assertContains(xmlReport, "<testcase name=\"smoke()\" classname=\"apkg.ATest\"")
+    }
+
     @Test
     @MacOnly
     fun `missing platform to test`() = runSlowTest {
@@ -222,8 +233,7 @@ class AmperTestBasicTest : AmperCliTestBase() {
         val projectContext = testProject("simple-multiplatform-cli")
         val result = runCli(projectDir = projectContext, "test", "--include-module=shared", "--platform=mingwX64")
 
-        result.assertStdoutContains("[       OK ] WorldTest.doTest")
-        result.assertStdoutContains("[  PASSED  ] 1 tests")
+        result.assertStdoutContains("Passed doTest")
     }
 
     @Test
@@ -232,8 +242,7 @@ class AmperTestBasicTest : AmperCliTestBase() {
         val projectContext = testProject("simple-multiplatform-cli")
         val result = runCli(projectDir = projectContext, "test", "--include-module=shared", "--platform=macosArm64")
 
-        result.assertStdoutContains("[       OK ] WorldTest.doTest")
-        result.assertStdoutContains("[  PASSED  ] 1 tests")
+        result.assertStdoutContains("Passed doTest")
     }
 
     @Test
@@ -242,8 +251,7 @@ class AmperTestBasicTest : AmperCliTestBase() {
         val projectContext = testProject("simple-multiplatform-cli")
         val result = runCli(projectDir = projectContext, "test", "--include-module=macos-cli")
 
-        result.assertStdoutContains("[       OK ] WorldTestFromMacOsCli.doTest")
-        result.assertStdoutContains("[  PASSED  ] 1 tests")
+        result.assertStdoutContains("Passed doTest")
     }
 
     @Test

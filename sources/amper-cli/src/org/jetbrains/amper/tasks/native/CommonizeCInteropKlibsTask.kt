@@ -5,30 +5,33 @@
 package org.jetbrains.amper.tasks.native
 
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
-import org.jetbrains.amper.compilation.KotlinNativeCompiler
 import org.jetbrains.amper.compilation.downloadNativeCompiler
-import org.jetbrains.amper.concurrency.mapConcurrently
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.engine.GenerateKlibsForIdeTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
-import org.jetbrains.amper.frontend.Fragment
-import org.jetbrains.amper.frontend.LeafFragment
-import org.jetbrains.amper.frontend.dr.resolver.native.commonizedPlatformsIdentifier
+import org.jetbrains.amper.frontend.AmperModule
+import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.commonizedCinteropLibrariesRoot
 import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.incrementalcache.executeForFiles
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
+import org.jetbrains.amper.kotlin.native.CommonizerTarget
+import org.jetbrains.amper.kotlin.native.asCommonizerTarget
+import org.jetbrains.amper.kotlin.native.dependencyLibrariesForCommonization
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
 import org.jetbrains.amper.processes.LoggingProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
 import org.jetbrains.amper.stdlib.io.path.cleanDirectoryExcept
-import org.jetbrains.amper.tasks.EmptyTaskResult
+import org.jetbrains.amper.stdlib.io.path.listDirectoryEntriesIfExistsOrEmpty
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
-import org.jetbrains.amper.tasks.artifacts.CinteropCommonizedKlibArtifact
 import org.jetbrains.amper.tasks.artifacts.CinteropKlibsArtifact
 import org.jetbrains.amper.tasks.artifacts.api.ArtifactSelector
 import org.jetbrains.amper.tasks.artifacts.api.ArtifactType
@@ -38,12 +41,29 @@ import java.nio.file.Path
 import kotlin.io.path.Path
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.createDirectories
-import kotlin.io.path.deleteRecursively
 import kotlin.io.path.div
 import kotlin.io.path.extension
 import kotlin.io.path.isDirectory
-import kotlin.io.path.listDirectoryEntries
 
+/**
+ * Commonizes all the cinterop libraries of the [module].
+ *
+ * The output has to be placed at [org.jetbrains.amper.frontend.commonizedCinteropLibrariesRoot], because the IDE
+ * looks the commonized klibs up there to analyze the code of the intermediate fragments using them.
+ *
+ * The layout inside is dictated by the commonizer tool:
+ * ```
+ * "dir"/
+ *   - "(platform1; platform2)"
+ *     - "foo"/ **
+ *     - "bar"/ **
+ *   - "(platform1; platform2; platform3)"
+ *     - "foo"/ **
+ *   - "(platform4; platform5)"
+ *     - "baz"/ **
+ * ```
+ * Use [org.jetbrains.amper.kotlin.native.asCommonizerTarget] to get subdirectory names for the platform sets.
+ */
 class CommonizeCInteropKlibsTask(
     buildOutputRoot: AmperBuildOutputRoot,
     private val userCacheRoot: AmperUserCacheRoot,
@@ -52,103 +72,156 @@ class CommonizeCInteropKlibsTask(
     private val jdkProvider: JdkProvider,
     private val processRunner: ProcessRunner,
     override val taskName: TaskName,
-    val fragment: Fragment,
+    val module: AmperModule,
 ) : ArtifactTaskBase(), GenerateKlibsForIdeTask {
-    init {
-        require(fragment !is LeafFragment) { "Nothing to commonize for a leaf fragment ${fragment.name}" }
-    }
 
-    private val kotlinVersion = fragment.settings.kotlin.version
+    /**
+     * Not the usual per-task output directory:
+     * the IDE looks up the commonized klibs at this well-known
+     * location to analyze the code of the intermediate fragments that use them.
+     */
+    private val taskOutputRoot = module.commonizedCinteropLibrariesRoot(buildOutputRoot.path)
+
     private val kotlinDownloader = KotlinArtifactsDownloader(userCacheRoot, incrementalCache)
+    private val kotlinVersion = module.fragments.first().settings.kotlin.version
 
     val cinteropKlibs by ArtifactSelector(
         type = ArtifactType(CinteropKlibsArtifact::class),
-        predicate = {
-            it.module == fragment.module &&
-                    it.isTest == fragment.isTest &&
-                    it.platform in fragment.platforms
-        },
-        description = "All cinterop klibs from ${fragment.module} that target any of ${fragment.platforms}",
+        predicate = { it.module == module },
+        description = "All cinterop klibs from ${module.userReadableName}",
         quantifier = Quantifier.AnyOrNone,
     )
 
-    val output by CinteropCommonizedKlibArtifact(
-        buildOutputRoot = buildOutputRoot,
-        fragment = fragment,
-        conventionPath = buildOutputRoot.path / "cinterop" / "commonized" / fragment.module.userReadableName / fragment.name,
+    private data class CinteropKlib(
+        /** `null` if there was an error generating this klib. */
+        val klibPath: Path?,
+        val name: String,
+        val leafPlatform: Platform,
     )
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
+        // cinterop "name" -> all the corresponding klibs from all the leaf platforms.
+        val allKlibsFlat = cinteropKlibs.flatMap { artifact ->
+            artifact.path.listDirectoryEntriesIfExistsOrEmpty().map {
+                CinteropKlib(
+                    name = it.cinteropName(),
+                    klibPath = it.takeIf { it.extension == "klib" },
+                    leafPlatform = artifact.platform,
+                )
+            }
+        }
+
+        // The Kotlin version can only be configured for the whole module, so every fragment uses the same one.
+        // Therefore, it is safe to take the version from an arbitrary first fragment.
+        // TODO: Cluster sets of commonization targets if they are non-intersecting?
+        //  this way there is no benefit of not re-reading klibs (no shared klibs)
+        //  and there might be a benefit of incremental granularity.
+        val relevantOutputs = allKlibsFlat.takeIf { it.isNotEmpty() }?.let { commonize(it) }.orEmpty()
+
+        cleanDirectoryExcept(taskOutputRoot, keepPaths = relevantOutputs)
+
+        return Result(taskOutputRoot)
+    }
+
+    data class Result(val path: Path): TaskResult
+
+    context(_: ProblemReporter)
+    private suspend fun commonize(
+        klibs: List<CinteropKlib>,
+    ): List<Path> {
+
+        val groupedByName: Map<String, List<CinteropKlib>> = klibs.groupBy(
+            keySelector = { it.name },
+        ).filter { [_, libs] ->
+            // Only include those entries where there are multiple klibs for one name;
+            // otherwise there is nothing to commonize.
+            libs.size > 1
+        }
+
+        if (groupedByName.isEmpty()) {
+            logger.debug("No relevant .klibs found to commonize, bailing out")
+            return []
+        }
+
         val compiler = downloadNativeCompiler(kotlinVersion, userCacheRoot, jdkProvider)
         val commonizerClasspath = kotlinDownloader.downloadKotlinCommonizerEmbeddable(kotlinVersion)
 
-        // cinterop "name" -> all the corresponding klibs from all the leaf platforms.
-        val klibsGroupedByName: Map<String, List<CinteropKlibsArtifact.Klib>> = cinteropKlibs.flatMap { klibsDir ->
-            klibsDir.allKlibs().filter { it.defOriginFragmentName == fragment.name }
-        }.groupBy { it.name }
+        val [targets: Set<CommonizerTarget>, outputs: Set<Path>] = run {
+            val targets = mutableSetOf<CommonizerTarget>()
+            val outputs = mutableSetOf<Path>()
 
-        if (klibsGroupedByName.isEmpty()) {
-            logger.debug("No relevant .klibs found to commonize, bailing out")
-            output.path.deleteRecursively()
-            return EmptyTaskResult
-        }
+            groupedByName.forEach { [name, libs] ->
+                val platforms = libs.mapTo(mutableSetOf()) { it.leafPlatform }
+                val commonizerTargets = commonizerTargetsFor(platforms)
+                targets.addAll(commonizerTargets)
 
-        output.path.createDirectories()
-        val relevantOutputs = klibsGroupedByName.entries.mapConcurrently { [name, klibs] ->
-            commonize(compiler, commonizerClasspath, name, klibs)
-        }
-
-        cleanDirectoryExcept(output.path, relevantOutputs)
-
-        return EmptyTaskResult
-    }
-
-    private suspend fun commonize(
-        compiler: KotlinNativeCompiler,
-        commonizerClasspath: List<Path>,
-        name: String,
-        klibs: List<CinteropKlibsArtifact.Klib>,
-    ): Path {
-        val target = fragment.platforms.commonizedPlatformsIdentifier()
-
-        val dependencies = buildList {
-            // Commonized platform libs (we depend on the corresponding task)
-            addAll((compiler.commonizedPath / target).listLibraries())
-            // Leaf ("un-commonized") platform libs are required as well.
-            fragment.platforms.forEach { platform ->
-                addAll((compiler.platformPath / platform.nameForCompiler).listLibraries())
+                commonizerTargets.forEach {
+                    // The commonizer names its output directories after the klib 'unique_name' of the input libraries
+                    outputs.add(taskOutputRoot / it.dirName / module.cinteropKlibBaseName(name))
+                }
             }
+
+            targets to outputs
         }
 
-        val commonizerArgs: MutableList<String> = [
-            "native-klib-commonize",
-            "-distribution-path",
-            compiler.kotlinNativeHome.absolutePathString(),
-            "-output-path",
-            output.path.absolutePathString(),
-            "-input-libraries",
-            klibs.joinToString(";") { it.path.absolutePathString() },
-            "-output-targets",
-            target,
-        ]
-        if (dependencies.isNotEmpty()) {
-            commonizerArgs += "-dependency-libraries"
-            commonizerArgs += dependencies.joinToString(";") { it.absolutePathString() }
+        val dependenciesString = targets
+            .flatMap {
+                // We depend on the task that populates the Kotlin/Native distribution's cache, so this is ok
+                // TODO: Need to prepend the target here like in KGP?
+                compiler.konanDistribution
+                    .dependencyLibrariesForCommonization(it)
+            }.distinct()
+            .joinToString(";") { it.absolutePathString() }
+
+        val inputLibraries = klibs
+            .mapNotNull { it.klibPath }
+
+        if (inputLibraries.isEmpty()) {
+            // Can happen at this stage if every cinterop processing failed
+            return []
         }
 
-        return incrementalCache.execute(
-            key = "${taskName.id.value}-$name",
-            inputValues = mapOf("commonizerArgs" to commonizerArgs.joinToString()),
+        val inputLibrariesString = inputLibraries
+            .joinToString(";") { it.absolutePathString() }
+
+        return incrementalCache.executeForFiles(
+            key = "${taskName.id.value}-$kotlinVersion",
+            inputValues = mapOf(
+                "outputs" to outputs.joinToString(";") { it.absolutePathString() },
+                "inputLibraries" to inputLibrariesString,
+                "dependencyLibraries" to dependenciesString,
+            ),
             inputFiles = buildList {
-                add(compiler.kotlinNativeHome)
-                klibs.mapTo(this) { it.path }
+                add(compiler.konanDistribution.homeDir)
+                klibs.mapNotNullTo(this) { it.klibPath }
+                addAll(inputLibraries)
                 addAll(commonizerClasspath)
             }
         ) {
-            logger.info("Commonizing '$name' (from ${klibs.size} klibs)...")
+            taskOutputRoot.createDirectories()
+
+            logger.debug("Commonizing from ${klibs.size} klibs...")
+            // NOTE: commonizer takes care of grouping the relevant klibs itself
+            val commonizerArgs: MutableList<String> = [
+                "native-klib-commonize",
+                "-distribution-path",
+                compiler.konanDistribution.homeDir.absolutePathString(),
+                "-output-path",
+                taskOutputRoot.absolutePathString(),
+                "-input-libraries",
+                inputLibrariesString,
+                "-output-targets",
+                targets.joinToString(";") { it.targetNameForCompiler },
+            ]
+
+            if (dependenciesString.isNotBlank()) {
+                commonizerArgs += "-dependency-libraries"
+                commonizerArgs += dependenciesString
+            }
+
             val result = processRunner.runJava(
                 jdk = compiler.jdk,
                 workingDir = Path("."),
@@ -156,21 +229,27 @@ class CommonizeCInteropKlibsTask(
                 classpath = commonizerClasspath,
                 programArgs = commonizerArgs,
                 argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
-                outputListener = LoggingProcessOutputListener(logger),
+                outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger = logger)),
             )
             if (result.exitCode != 0) {
                 userReadableError("cinterop commonization failed, see the errors above")
             }
-            val actualResult = output.path / target / name
-            check(actualResult.isDirectory()) {
-                "Expected $actualResult to exist after commonization"
+            outputs.forEach {
+                check(it.isDirectory()) { "Expected `$it` to exist after commonization" }
             }
-            IncrementalCache.ExecutionResult([actualResult])
-        }.outputFiles.single()
+            outputs.toList()
+        }
+    }
+
+    /** All the commonizer targets from all the matching fragments for the given set of platforms */
+    private fun commonizerTargetsFor(platforms: Set<Platform>): Set<CommonizerTarget> {
+        return module.fragments
+            .filter { !it.isTest && it.cinteropPath != null && it.platforms.size > 1 }
+            .map { it.platforms }
+            .distinct()
+            .filter { fragmentPlatforms -> platforms.containsAll(fragmentPlatforms) }
+            .mapTo(mutableSetOf()) { it.asCommonizerTarget() }
     }
 
     private val logger = LoggerFactory.getLogger(javaClass)
-
-    private fun Path.listLibraries() = listDirectoryEntries()
-        .filter { it.isDirectory() || it.extension == "klib" }
 }

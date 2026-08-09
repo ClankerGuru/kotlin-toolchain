@@ -11,7 +11,6 @@ import org.jetbrains.amper.frontend.LocalModuleDependency
 import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Notation
-import org.jetbrains.amper.frontend.RepositoriesModulePart
 import org.jetbrains.amper.frontend.aomBuilder.readProjectModel
 import org.jetbrains.amper.frontend.project.AmperProjectContext
 import org.jetbrains.amper.frontend.schema.ProductType
@@ -124,6 +123,31 @@ class AmperProjectStructureTest {
         )
     }
 
+    @Test
+    fun `modules with UsedInIdePlugin annotation should be exported by amper-libraries-for-idea`() = runTestWithMdc {
+        val modules = readAmperProjectModel().modules
+        val ideaLibrariesModule = modules.find { it.userReadableName == "amper-libraries-for-idea" }
+            ?: error("Module 'amper-libraries-for-idea' not found, please update this test if it was renamed")
+
+        val ideaDependenciesByModule = ideaLibrariesModule.localModuleDependencies(includeTestDeps = false)
+            .associate { it.module.userReadableName to it.exported }
+
+        val modulesWithUsedInIdeaAnnotation = modules.filter { it.hasUsedInIdeaAnnotationInKotlinSources() }
+        val missingDependencies = modulesWithUsedInIdeaAnnotation.filter { module ->
+            ideaDependenciesByModule[module.userReadableName] != true
+        }
+        if (missingDependencies.isNotEmpty()) {
+            val missingModulePaths = missingDependencies
+                .map(::modulePathFromProjectRoot)
+                .sorted()
+                .joinToString("\n") { "  - $it: exported" }
+            fail(
+                "The following modules contain `@UsedInIdePlugin` mention in a `.kt` file and must be exported " +
+                        "dependencies of //sources/amper-libraries-for-idea:\n\n$missingModulePaths"
+            )
+        }
+    }
+
     private fun assertTransitiveTemplateUsage(
         consumerMoniker: String,
         templateFileName: String,
@@ -164,52 +188,67 @@ class AmperProjectStructureTest {
         return usedTemplates.any { "$it".endsWith(templateFileName) }
     }
 
+    private fun AmperModule.hasUsedInIdeaAnnotationInKotlinSources(): Boolean = fragments
+        .filterNot(Fragment::isTest)
+        .flatMap { it.sourceRoots }
+        .flatMap { it.walk() }
+        .filter { it.name.endsWith(".kt") }
+        .any { it.containsUsedInIdeaAnnotationMention() }
+
+    private fun Path.containsUsedInIdeaAnnotationMention(): Boolean =
+        readLines().any { usedInIdeaAnnotationRegex.containsMatchIn(it) }
+
+    private fun modulePathFromProjectRoot(module: AmperModule): String =
+        "//${module.source.moduleDir.relativeTo(Dirs.amperCheckoutRoot)}"
+
+    private val usedInIdeaAnnotationRegex = Regex("""@(?:\w+:)?(?:[\w.]+\.)?UsedInIdePlugin\b""")
+
     @Test
-    fun `Amper-agnostic library modules don't use the word Amper`() = runTestWithMdc {
+    fun `KTC-agnostic library modules don't use the word Kotlin Toolchain, KTC, or Amper`() = runTestWithMdc {
         val invalidLines = readAmperProjectModel()
             .modules
-            .filter { it.isAmperAgnosticLibrary() }
-            .map { it to it.linesWithTheWordAmper() }
+            .filter { it.isKTCAgnosticLibrary() }
+            .map { it to it.linesWithKtcWords() }
             .filter { it.second.isNotEmpty() }
         if (invalidLines.isNotEmpty()) {
             fail(
-                "Some Amper-agnostic library modules contain the word 'Amper'.\n\n" +
+                "Some KTC-agnostic library modules contain words that relate them to the Kotlin Toolchain.\n\n" +
                     invalidLines.joinToString("\n\n") { [module, linesWithAmper] ->
-                        "Module '${module.userReadableName}' uses the word 'Amper':\n" +
+                        "Module '${module.userReadableName}':\n" +
                                 linesWithAmper.joinToString("\n") { "  - $it" }
-                    } + "\n\nMake sure these modules are Amper-agnostic.")
+                    } + "\n\nMake sure these modules are KTC-agnostic.")
         }
     }
 
-    private fun AmperModule.linesWithTheWordAmper(): List<String> = fragments.flatMap { it.linesWithTheWordAmper() }
+    private fun AmperModule.linesWithKtcWords(): List<String> = fragments.flatMap { it.linesWithKtcWords() }
 
-    private fun Fragment.linesWithTheWordAmper(): Sequence<String> =
+    private fun Fragment.linesWithKtcWords(): Sequence<String> =
         (sourceRoots.flatMap { it.walk() } + resourcesPath.walk())
-            .flatMap { it.linesWithTheWordAmper() }
+            .flatMap { it.linesWithKtcWords() }
             .asSequence()
 
     /**
      * We are still in the Amper repo, and the libraries are not yet (or maybe ever) separated from Amper, so they still
      * legitimately use the org.jetbrains.amper package root. Apart from that, there should be no Amper reference.
      */
-    private val amperExceptInPackageRegex = Regex("""(?<!org\.jetbrains\.)[aA]mper""")
-    private fun Path.linesWithTheWordAmper(): List<String> = readLines()
+    private val amperExceptInPackageRegex = Regex("""(?<!org\.jetbrains\.)[aA]mper|[kK]otlin [tT]oolchain|KTC""")
+    private fun Path.linesWithKtcWords(): List<String> = readLines()
         .withIndex()
         .filter { it.value.contains(amperExceptInPackageRegex) }
         .map { (index, value) -> "${absolutePathString()}:$index: $value" }
 
     @Test
-    fun `Amper-agnostic library modules don't depend on Amper-aware modules`() = runTestWithMdc {
+    fun `KTC-agnostic library modules don't depend on KTC-aware modules`() = runTestWithMdc {
         val invalidDeps = readAmperProjectModel()
             .modules
-            .filter { it.isAmperAgnosticLibrary() }
+            .filter { it.isKTCAgnosticLibrary() }
             .map { it to it.nonLibraryDependencies(includeTestDeps = true) }
             .filter { it.second.isNotEmpty() }
         if (invalidDeps.isNotEmpty()) {
             fail(
-                "Some Amper-agnostic library modules depend on Amper-aware modules.\n\n" +
+                "Some KTC-agnostic library modules depend on KTC-aware modules.\n\n" +
                         invalidDeps.joinToString("\n\n") { [module, dependencies] ->
-                            "Module '${module.userReadableName}' depends on Amper-aware module(s):\n" +
+                            "Module '${module.userReadableName}' depends on KTC-aware module(s):\n" +
                                     dependencies.joinToString("\n") { "  - $it" }
                         } + "\n\nRemove these dependencies or move the modules out of the 'libraries' directory.")
         }
@@ -259,11 +298,8 @@ class AmperProjectStructureTest {
                 .modules
                 // plugins declare mavenLocal when the version is SNAPSHOT to resolve amper-extensibility-api.
                 .filterNot { it.type == ProductType.JVM_AMPER_PLUGIN }
-                .flatMap { it.parts }
-                .filterIsInstance<RepositoriesModulePart>()
-                .flatMap { it.mavenRepositories }
-                .filter { it.url == SpecialMavenLocalUrl }
-                .none { it.resolve }
+                .flatMap { it.mavenResolveRepositories }
+                .none { it.url == SpecialMavenLocalUrl }
         }
     }
 
@@ -275,10 +311,10 @@ class AmperProjectStructureTest {
 
     private fun AmperModule.nonLibraryDependencies(includeTestDeps: Boolean): List<String> =
         localModuleDependencies(includeTestDeps)
-            .filterNot { it.module.isAmperAgnosticLibrary() }
+            .filterNot { it.module.isKTCAgnosticLibrary() }
             .map { it.module.source.moduleDir.relativeTo(Dirs.amperCheckoutRoot).toString() }
 
-    private fun AmperModule.isAmperAgnosticLibrary(): Boolean =
+    private fun AmperModule.isKTCAgnosticLibrary(): Boolean =
         source.moduleDir.absolute().startsWith(Dirs.amperCheckoutRoot.resolve("sources/libraries"))
 
     private fun AmperModule.localModuleDependencies(includeTestDeps: Boolean): List<LocalModuleDependency> = fragments

@@ -4,9 +4,11 @@
 
 package org.jetbrains.amper.cli.test
 
-import org.jetbrains.amper.cli.test.utils.assertLogStartsWith
+import kotlinx.coroutines.launch
+import org.jetbrains.amper.cli.test.utils.assertFileContentEquals
 import org.jetbrains.amper.cli.test.utils.assertStderrContains
 import org.jetbrains.amper.cli.test.utils.assertStdoutContains
+import org.jetbrains.amper.cli.test.utils.getTaskOutputPath
 import org.jetbrains.amper.cli.test.utils.readTelemetrySpans
 import org.jetbrains.amper.cli.test.utils.runSlowTest
 import org.jetbrains.amper.processes.ProcessInput
@@ -16,13 +18,18 @@ import org.jetbrains.amper.system.info.SystemInfo
 import org.jetbrains.amper.test.LinuxOnly
 import org.jetbrains.amper.test.MacOnly
 import org.jetbrains.amper.test.WindowsOnly
+import org.jetbrains.amper.test.processes.LineAwaitingProcessOutputListener
+import org.jetbrains.amper.test.processes.TestReporterProcessOutputListener
 import org.jetbrains.amper.test.spans.kotlinJvmCompilationSpans
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.Disabled
-import org.slf4j.event.Level
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import kotlin.test.Test
 import kotlin.test.assertContains
-import kotlin.test.assertTrue
 
 class AmperRunTest : AmperCliTestBase() {
 
@@ -38,24 +45,26 @@ class AmperRunTest : AmperCliTestBase() {
         val r = runCli(projectDir = testProject("jvm-kotlin-test-smoke"), "run", "--help")
 
         // Check that '--' is printed before program arguments
-        val string = "Usage: kotlin run [<options>] -- [<app_arguments>]..."
+        val usageText = """
+            Usage:
+              kotlin run [<options>] -- [<app_arguments>]...
+              kotlin run --script <script_path> [<script_options>] -- [<script_arguments>]...
+              kotlin run <script_path> [<script_options>] -- [<script_arguments>]...
+        """.trimIndent()
 
-        assertTrue("There should be '$string' in `run --help` output") {
-            r.stdout.lines().any { it == string }
-        }
+        val actualUsageOutput = r.stdoutClean.lines().takeWhile { it.isNotBlank() }.joinToString("\n")
+        assertEquals(usageText, actualUsageOutput)
     }
 
     @Test
     fun `mixed java kotlin`() = runSlowTest {
         val result = runCli(projectDir = testProject("java-kotlin-mixed"), "run")
-        result.assertLogStartsWith("Process exited with exit code 0", Level.INFO)
         result.assertStdoutContains("Output: <XYZ>")
     }
 
     @Test
     fun `jvm hello world with custom JDK 26`() = runSlowTest {
         val result = runCli(projectDir = testProject("jvm-custom-jdk"), "run")
-        result.assertLogStartsWith("Process exited with exit code 0", Level.INFO)
         result.assertStdoutContains("Hello")
     }
 
@@ -151,7 +160,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
         val r = runCli(
             projectDir = testProject("multiplatform-input"),
             "run", "--module", "jvm-app",
-            stdin = ProcessInput.Text("Hello World!\nBye World."),
+            stdin = ProcessInput.text("Hello World!\nBye World."),
         )
 
         assertContains(r.stdout, "Input: 'Hello World!'")
@@ -163,7 +172,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
         val r = runCli(
             projectDir = testProject("multiplatform-input"),
             "run", "--module", "macos-app",
-            stdin = ProcessInput.Text("Hello World!\nBye World."),
+            stdin = ProcessInput.text("Hello World!\nBye World."),
         )
 
         assertContains(r.stdout, "Input: 'Hello World!'")
@@ -246,7 +255,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
         val projectRoot = testProject("jvm-exit-code")
 
         val result = runCli(projectDir = projectRoot, "run", expectedExitCode = 5, assertEmptyStdErr = false)
-        result.assertStderrContains("Process exited with exit code 5")
+        result.assertStderrContains("Process failed with exit code 5")
     }
 
     @Test
@@ -259,7 +268,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
             "run", "--module", "linux-cli", "--platform=linuxX64",
             expectedExitCode = 5, assertEmptyStdErr = false,
         )
-        result.assertStderrContains("Process exited with exit code 5")
+        result.assertStderrContains("Process failed with exit code 5")
     }
 
     @Test
@@ -272,7 +281,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
             "run", "--module", "macos-cli",
             expectedExitCode = 5, assertEmptyStdErr = false,
         )
-        result.assertStderrContains("Process exited with exit code 5")
+        result.assertStderrContains("Process failed with exit code 5")
     }
 
     @Test
@@ -285,7 +294,7 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
             "run", "--module", "windows-cli",
             expectedExitCode = 5, assertEmptyStdErr = false,
         )
-        result.assertStderrContains("Process exited with exit code 5")
+        result.assertStderrContains("Process failed with exit code 5")
     }
 
     @Test
@@ -426,17 +435,59 @@ ARG2: <${argumentsWithSpecialChars[2]}>"""
     }
 
     @Test
-    fun `run fails gracefully for Wasm JS app`() = runSlowTest {
+    fun `run wasm-js application on wasm-js`() = runSlowTest {
         val projectRoot = testProject("wasm-js-app")
+
+        val regex = Regex("""Responding at http://127\.0\.0\.1:(\d+)""")
 
         val result = runCli(
             projectDir = projectRoot,
-            "run",
-            expectedExitCode = 1,
-            assertEmptyStdErr = false,
+            "build",
         )
 
-        result.assertStderrContains("Module 'wasm-js-app' of type 'wasm-js/app' cannot be run directly by the Kotlin Toolchain at the moment")
+        val lineWaitingListener = LineAwaitingProcessOutputListener { line ->
+            regex.find(line) != null
+        }
+
+        val job = launch {
+            runCli(
+                projectDir = projectRoot,
+                "run",
+                "--port=0",
+                "--no-open-browser",
+                outputListener = TestReporterProcessOutputListener("amper", testReporter)
+                        + lineWaitingListener,
+            )
+        }
+
+        try {
+            val matchedLine = lineWaitingListener.awaitLine()
+
+            val port = regex.find(matchedLine)!!.groupValues[1].toInt()
+
+            val mainFileName = "wasm-js-app.wasm"
+
+            val client = HttpClient.newHttpClient()
+            val requestWasm = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:$port/$mainFileName"))
+                .GET()
+                .build()
+
+            val wasmFileFromServer = projectRoot.resolve(mainFileName)
+            val response = client.send(
+                requestWasm,
+                HttpResponse.BodyHandlers.ofFile(wasmFileFromServer)
+            )
+            assertEquals(200, response.statusCode())
+            assertFileContentEquals(
+                result
+                    .getTaskOutputPath(":wasm-js-app:buildWasmJsAppWasmJsDebug")
+                    .resolve(mainFileName),
+                wasmFileFromServer,
+            )
+        } finally {
+            job.cancel()
+        }
     }
 
     @Test

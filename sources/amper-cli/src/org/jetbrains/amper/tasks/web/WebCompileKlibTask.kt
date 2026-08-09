@@ -7,7 +7,7 @@ package org.jetbrains.amper.tasks.web
 import com.github.ajalt.mordant.terminal.Terminal
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.terminal.printCompilationSuccess
@@ -16,13 +16,13 @@ import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
 import org.jetbrains.amper.compilation.KotlinCompilationType
 import org.jetbrains.amper.compilation.KotlinUserSettings
 import org.jetbrains.amper.compilation.ResolvedCompilerPlugin
+import org.jetbrains.amper.compilation.compiler.downloadKotlinCompiler
 import org.jetbrains.amper.compilation.downloadCompilerPlugins
 import org.jetbrains.amper.compilation.kotlinModuleName
 import org.jetbrains.amper.compilation.serializableKotlinSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.compilation.validSourceFileExtensions
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -33,14 +33,13 @@ import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.frontend.jdkSettings
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.Jdk
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jvm.getJdkOrUserError
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.LoggingProcessOutputListener
-import org.jetbrains.amper.processes.runJava
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.SourceRoot
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -57,7 +56,6 @@ import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
-import kotlin.io.path.Path
 import kotlin.io.path.extension
 import kotlin.io.path.pathString
 import kotlin.io.path.walk
@@ -94,9 +92,9 @@ internal abstract class WebCompileKlibTask(
         quantifier = Quantifier.AnyOrNone,
     )
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
         val fragments = module.fragments.filter {
             it.platforms.contains(platform) && it.isTest == isTest
@@ -154,7 +152,7 @@ internal abstract class WebCompileKlibTask(
             ),
             inputFiles = sources + libraryPaths,
         ) {
-            cleanDirectory(taskOutputRoot.path)
+            taskOutputRoot.path.clean()
 
             val artifact = taskOutputRoot.path
 
@@ -194,6 +192,7 @@ internal abstract class WebCompileKlibTask(
         )
     }
 
+    context(_: ProblemReporter)
     private suspend fun compileSources(
         jdk: Jdk,
         kotlinUserSettings: KotlinUserSettings,
@@ -203,8 +202,9 @@ internal abstract class WebCompileKlibTask(
         librariesPaths: List<Path>,
         friendPaths: List<Path>,
     ) {
-        val compilerJars = kotlinArtifactsDownloader.downloadKotlinCompilerEmbeddable(
+        val compiler = kotlinArtifactsDownloader.downloadKotlinCompiler(
             version = kotlinUserSettings.compilerVersion,
+            jdk = jdk,
         )
         val compilerPlugins = kotlinArtifactsDownloader.downloadCompilerPlugins(
             plugins = kotlinUserSettings.compilerPlugins,
@@ -230,17 +230,10 @@ internal abstract class WebCompileKlibTask(
             .setAttribute("compiler-version", kotlinUserSettings.compilerVersion)
             .setListAttribute("compiler-args", compilerArgs)
             .use {
-                logger.info("Compiling Kotlin ${expectedPlatform.name} for module '${module.userReadableName}'...")
-                val result = processRunner.runJava(
-                    jdk = jdk,
-                    workingDir = Path("."),
-                    mainClass = "org.jetbrains.kotlin.cli.js.K2JSCompiler",
-                    classpath = compilerJars,
-                    programArgs = compilerArgs,
-                    jvmArgs = emptyList(),
-                    argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
-                    outputListener = LoggingProcessOutputListener(logger),
-                )
+                logger.infoNoConsole("Compiling module '${module.userReadableName}' for platform '${platform.pretty}'...")
+                val result = context(processRunner) {
+                    compiler.compileJs(compilerArgs = compilerArgs, ArgsMode.ArgFile(tempRoot = tempRoot))
+                }
                 if (result.exitCode != 0) {
                     userReadableError("Kotlin ${expectedPlatform.name} compilation failed (see errors above)")
                 }

@@ -9,32 +9,32 @@ android-tools = "32.2.1"
 apache-commons = "1.27.1"
 bouncycastle = "1.84"
 clikt = "5.1.0"
-compose-hot-reload-version = "1.1.1" # AUTO-UPDATED by syncVersions.main.kts - DO NOT RENAME NOR UPDATE HERE
+compose-hot-reload-version = "1.2.0" # AUTO-UPDATED by 'do syncVersions' - DO NOT RENAME NOR UPDATE HERE
 eclipse-jgit = "7.2.1.202505142326-r"
 google-services = "4.4.3"
 gradle-toolingApi = "9.4.1"
 gradleplugins-gradle-api = "8.11.1" # Limited by https://mvnrepository.com/artifact/dev.gradleplugins/gradle-api
 intellij-async-profiler = "4.1-0"
-intellij-fastutil = "8.5.16-jb1" # aligned with IntelliJ platform - UPDATE WITH CARE
+intellij-fastutil = "8.5.18-jb1" # aligned with IntelliJ platform - see https://code.jetbrains.team/p/ij/repositories/ultimate/files/261.26222/community/.idea/libraries/fastutil_min.xml
 intellij-parsing = "0.3.154"
-intellij-platform = "253.29346.138"
+intellij-platform = "261.26222.65"
 intellij-xcodemodel = "241.14980"
 jetbrains-annotations = "26.1.0"
 jna = "5.18.1"
 junit-jupiter = "6.0.3" # The one used for Amper's own tests, not for users, so we can bump
-junit5-platform = "1.14.3" # AUTO-UPDATED by syncVersions.main.kts - DO NOT RENAME NOR UPDATE HERE
+junit5-platform = "1.14.3" # AUTO-UPDATED by 'do syncVersions' - DO NOT RENAME NOR UPDATE HERE
 kaml = "0.76.0"
-kotlin = "2.3.21" # AUTO-UPDATED by syncVersions.main.kts - DO NOT RENAME NOR UPDATE HERE
+kotlin = "2.3.21" # AUTO-UPDATED by 'do syncVersions' - DO NOT RENAME NOR UPDATE HERE
 kotlin-bta = "2.4.0" # Should be at least as high as default Kotlin version for users (this is covered with a test)
 kotlinpoet = "2.2.0"
-kotlinx-coroutines = "1.10.1" # aligned with IntelliJ platform - UPDATE WITH CARE
+kotlinx-coroutines = "1.10.2" # aligned with IntelliJ platform - see https://code.jetbrains.team/p/ij/repositories/ultimate/files/261.26222/.idea/libraries/kotlinx_coroutines_core.xml
 kotlinx-datetime = "0.7.1"
-ktor = "3.1.3" # aligned with IntelliJ platform - UPDATE WITH CARE
-maven = "3.9.9"
+ktor = "3.4.1" # aligned with IntelliJ platform - see https://code.jetbrains.team/p/ij/repositories/ultimate/files/261.26222/.idea/libraries/ktor_client_core.xml
+maven = "3.9.16"
 maven-plugin-annotations = "3.15.2"
 maven-reporting = "4.0.0"
-maven-resolver = "1.9.22"
-maven-site-plugin = "3.21.0"
+maven-resolver = "1.9.27"
+maven-site-plugin = "3.22.0"
 mordant = "3.0.2"
 opentelemetry = "1.60.1"
 slf4j = "2.0.16"
@@ -65,7 +65,6 @@ charleskorn-kaml = { module = "com.charleskorn.kaml:kaml", version.ref = "kaml" 
 clikt = { module = "com.github.ajalt.clikt:clikt", version.ref = "clikt" }
 clikt-markdown = { module = "com.github.ajalt.clikt:clikt-markdown", version.ref = "clikt" }
 compose-hot-reload-core = { module = "org.jetbrains.compose.hot-reload:hot-reload-core", version.ref = "compose-hot-reload-version" }
-compose-hot-reload-devtools-api = { module = "org.jetbrains.compose.hot-reload:hot-reload-devtools-api", version.ref = "compose-hot-reload-version" }
 compose-hot-reload-orchestration = { module = "org.jetbrains.compose.hot-reload:hot-reload-orchestration", version.ref = "compose-hot-reload-version" }
 google-services-gradle-plugin =  { module = "com.google.gms:google-services", version.ref = "google-services" }
 gradle-api =  { module = "dev.gradleplugins:gradle-api", version.ref = "gradleplugins-gradle-api" }
@@ -78,7 +77,6 @@ intellij-jps-build-javac-rt = { module = "com.jetbrains.intellij.platform:jps-bu
 intellij-parsing-core = { module = "org.jetbrains:ij-parsing-core", version.ref = "intellij-parsing" }
 intellij-platform-core = { module = "com.jetbrains.intellij.platform:core", version.ref = "intellij-platform" }
 intellij-platform-coreImpl = { module = "com.jetbrains.intellij.platform:core-impl", version.ref = "intellij-platform" }
-intellij-platform-ideCore = { module = "com.jetbrains.intellij.platform:ide-core", version.ref = "intellij-platform" }
 intellij-platform-util = { module = "com.jetbrains.intellij.platform:util", version.ref = "intellij-platform" }
 intellij-platform-utilEx = { module = "com.jetbrains.intellij.platform:util-ex", version.ref = "intellij-platform" }
 jetbrains-annotations = { module = "org.jetbrains:annotations", version.ref = "jetbrains-annotations" }
@@ -119,10 +117,12 @@ ktor-server-sse = { module = "io.ktor:ktor-server-sse", version.ref = "ktor" }
 maven-artifact = { module = "org.apache.maven:maven-artifact", version.ref = "maven" }
 maven-compat = { module = "org.apache.maven:maven-compat", version.ref = "maven" }
 maven-core = { module = "org.apache.maven:maven-core", version.ref = "maven" }
+maven-model = { module = "org.apache.maven:maven-model", version.ref = "maven" }
 maven-plugin-annotations = { module = "org.apache.maven.plugin-tools:maven-plugin-annotations", version.ref = "maven-plugin-annotations" }
 maven-reporting = { module = "org.apache.maven.reporting:maven-reporting-impl", version.ref = "maven-reporting" }
+maven-resolver-api = { module = "org.apache.maven.resolver:maven-resolver-api", version.ref = "maven-resolver" }
 maven-resolver-connectorBasic = { module = "org.apache.maven.resolver:maven-resolver-connector-basic", version.ref = "maven-resolver" }
-maven-resolver-transportHttp = { module = "org.apache.maven.resolver:maven-resolver-transport-http", version.ref = "maven-resolver" }
+maven-resolver-transport-http = { module = "org.apache.maven.resolver:maven-resolver-transport-http", version.ref = "maven-resolver" }
 maven-site-plugin = { module = "org.apache.maven.plugins:maven-site-plugin", version.ref = "maven-site-plugin" }
 mordant = { module = "com.github.ajalt.mordant:mordant", version.ref = "mordant" }
 mordantCoroutines = { module = "com.github.ajalt.mordant:mordant-coroutines", version.ref = "mordant" }

@@ -41,7 +41,7 @@ import org.jetbrains.amper.engine.Task
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
-import org.jetbrains.amper.frontend.mavenResolveRepositories
+import org.jetbrains.amper.frontend.isMavenLocal
 import org.jetbrains.amper.frontend.plugins.AmperMavenPluginMojo
 import org.jetbrains.amper.maven.publish.createMavenExecutionRequest
 import org.jetbrains.amper.maven.publish.createRepositorySession
@@ -78,9 +78,9 @@ class ExecuteMavenMojoTask(
     private val pluginCoordinates = "${mavenPlugin.groupId}:${mavenPlugin.artifactId}:${mavenPlugin.version}"
     private val mavenBuildDir get() = Path(mavenProject.build.directory)
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): TaskResult {
         val localRepoPath = MavenLocalRepository.Default.repository
         val repoSession = plexus.createRepositorySession(localRepoPath)
@@ -92,9 +92,11 @@ class ExecuteMavenMojoTask(
                         id = it.id
                         url = it.url
 
-                        if (it.userName != null && it.password != null) addServer {
-                            username = it.userName
-                            password = it.password
+                        it.credentials?.let { (password, userName) ->
+                            addServer {
+                                this.username = userName
+                                this.password = password
+                            }
                         }
                     }
                 }

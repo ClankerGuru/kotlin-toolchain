@@ -8,14 +8,17 @@ val AomModelDiagnosticFactories: List<AomModelDiagnosticFactory> = listOf(
     JvmReleaseLowerThanDependencies,
     ModuleDependencyLoopFactory,
     PublishingSettingsMissingInDependencies,
+    ComposeHotReloadVersionConflictFactory,
 )
 
 val AomSingleModuleDiagnosticFactories: List<AomSingleModuleDiagnosticFactory> = listOf(
     AndroidVersionShouldBeAtLeastMinSdkFactory,
     ComposeVersionWithDisabledCompose,
-    JavaIncrementalCompilationRequiresJava16Factory,
+    JavaIncrementalCompilationRequiresJava21Factory,
     JdkDistributionRequiresLicenseFactory,
     JUnitRequiresHigherJdkVersionFactory,
+    KotlinIncrementalCompilationMayBehaveIncorrectlyFactory,
+    KotlinVersionDoesNotSupportJdkFactory,
     SerializationVersionWithDisabledSerialization,
     SigningEnabledWithoutPropertiesFileFactory,
     KeystorePropertiesDoesNotContainKeyFactory,

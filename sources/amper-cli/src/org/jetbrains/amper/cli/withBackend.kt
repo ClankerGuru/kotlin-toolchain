@@ -7,34 +7,31 @@ package org.jetbrains.amper.cli
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
+import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.engine.TaskExecutor
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.tasks.AllRunSettings
+import org.jetbrains.amper.tasks.CinteropGenSettings
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.contracts.InvocationKind
 import kotlin.contracts.contract
 
-private val backendInitialized = AtomicReference<Throwable>(null)
-
 internal suspend fun <T> withBackend(
-    cliContext: CliContext,
+    cliContext: ProjectCliContext,
     model: Model,
     runSettings: AllRunSettings = AllRunSettings(),
+    cinteropGenSettings: CinteropGenSettings = CinteropGenSettings(),
+    includePluginTasks: Boolean = true,
     taskExecutionMode: TaskExecutor.Mode = TaskExecutor.Mode.FAIL_FAST,
     block: suspend (AmperBackend) -> T,
 ): T {
     contract {
         callsInPlace(block, InvocationKind.EXACTLY_ONCE)
         returnsResultOf(block)
-    }
-    val initializedException = backendInitialized.getAndSet(Throwable())
-    if (initializedException != null) {
-        throw IllegalStateException("withBackend was already called, see nested exception", initializedException)
     }
 
     // TODO think of a better place to activate it. e.g. we need it in tests too
@@ -48,14 +45,20 @@ internal suspend fun <T> withBackend(
             context = cliContext,
             model = model,
             runSettings = runSettings,
+            cinteropGenSettings = cinteropGenSettings,
+            includePluginTasks = includePluginTasks,
             taskExecutionMode = taskExecutionMode,
             backgroundScope = backgroundScope,
         )
-        spanBuilder("Run command with backend").use {
-            block(backend)
-        }.also {
+        try {
+            spanBuilder("Run command with backend").use {
+                block(backend)
+            }
+        } finally {
             spanBuilder("Await background scope completion").use {
-                cancelAndWaitForScope(backgroundScope)
+                // backgroundScope.cancel() would be sufficient because coroutineScope{} would wait,
+                // but by waiting here we can measure the waiting time with telemetry
+                backgroundScope.coroutineContext.job.cancelAndJoin()
             }
         }
     }
@@ -63,17 +66,3 @@ internal suspend fun <T> withBackend(
 
 private fun CoroutineScope.childScope(name: String): CoroutineScope =
     CoroutineScope(coroutineContext + SupervisorJob(parent = coroutineContext.job) + CoroutineName(name))
-
-private suspend fun cancelAndWaitForScope(scope: CoroutineScope) {
-    val normalTerminationMessage = "terminating scope normally"
-
-    try {
-        val job = scope.coroutineContext.job
-        job.cancel(normalTerminationMessage)
-        job.join()
-    } catch (t: Throwable) {
-        if (t.message != normalTerminationMessage) {
-            throw t
-        }
-    }
-}

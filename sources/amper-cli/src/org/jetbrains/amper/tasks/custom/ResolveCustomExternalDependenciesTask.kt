@@ -1,5 +1,5 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.tasks.custom
@@ -27,6 +27,7 @@ import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.ModulePart
 import org.jetbrains.amper.frontend.Notation
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.SourceAndroidConventionPaths
 import org.jetbrains.amper.frontend.VersionCatalog
 import org.jetbrains.amper.frontend.aomBuilder.DefaultLocalModuleDependency
 import org.jetbrains.amper.frontend.api.DefaultTrace
@@ -37,12 +38,12 @@ import org.jetbrains.amper.frontend.dr.resolver.ModuleResolutionFilter
 import org.jetbrains.amper.frontend.dr.resolver.ResolutionType
 import org.jetbrains.amper.frontend.dr.resolver.getExternalDependencies
 import org.jetbrains.amper.frontend.dr.resolver.toDrMavenCoordinates
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.frontend.plugins.AmperMavenPluginDescription
 import org.jetbrains.amper.frontend.plugins.TaskFromPluginDescription
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.Settings
 import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.toIncrementalCacheResult
@@ -73,9 +74,9 @@ internal class ResolveCustomExternalDependenciesTask(
 
     private val mavenResolver = CliReportingMavenResolver(userCacheRoot, incrementalCache)
 
+    context(executionContext: TaskGraphExecutionContext)
     override suspend fun run(
         dependenciesResult: List<TaskResult>,
-        executionContext: TaskGraphExecutionContext,
     ): Result {
         val dependencyPaths: List<Path> =
             when {
@@ -112,6 +113,7 @@ internal class ResolveCustomExternalDependenciesTask(
         )
     }
 
+    context(_: ProblemReporter)
     private suspend fun AmperModule.resolveModuleDependencies(): List<Path> {
         val moduleDependencies = with(ModuleDependencies) {
             val resolutionSettings = AmperResolutionSettings(userCacheRoot, incrementalCache, GlobalOpenTelemetry.get())
@@ -133,6 +135,7 @@ internal class ResolveCustomExternalDependenciesTask(
         }
     }
 
+    context(_: ProblemReporter)
     private suspend fun resolveExternalMavenDependencies(externalDependencies: List<MavenCoordinates>): List<Path> {
         val repositories = module.mavenResolveRepositories.map { it.toRepository() }
 
@@ -235,6 +238,8 @@ internal class ResolveCustomExternalDependenciesTask(
             override val aliases: Map<String, Set<Platform>> = emptyMap()
             override val fragments: MutableList<Fragment> = mutableListOf()
             override val artifacts: List<Artifact> = emptyList()
+            @Suppress("DEPRECATION")
+            @Deprecated("Old mechanism. Use normal Kotlin API to expose things in the model")
             override val parts: ClassBasedSet<ModulePart<*>> = hostModule.parts
             override val usedCatalog: VersionCatalog = hostModule.usedCatalog
             override val usedTemplates: List<VirtualFile> = emptyList()
@@ -264,7 +269,7 @@ internal class ResolveCustomExternalDependenciesTask(
             override val sourceRoots: List<Path> = emptyList()
             override val resourcesPath: Path = Path(".")
             override val composeResourcesPath: Path = Path(".")
-            override val hasAnyComposeResources: Boolean = false
+            override val sourceAndroidConventionPaths: SourceAndroidConventionPaths? = null
             override val cinteropPath: Path? get() = null
 
             override val settings: Settings =
@@ -273,6 +278,10 @@ internal class ResolveCustomExternalDependenciesTask(
             override fun generatedSourceDirs(buildOutputRoot: Path): List<Path> = emptyList()
             override fun generatedResourceDirs(buildOutputRoot: Path): List<Path> = emptyList()
             override fun generatedClassDirs(buildOutputRoot: Path): List<Path> = emptyList()
+            override fun preparedComposeResourcesConventionPath(buildOutputRoot: Path): Path = Path(".")
+            override fun generatedCinteropKlibsDirPath(buildOutputRoot: Path): Path? = null
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun generatedCinteropKlibPaths(buildOutputRoot: Path): List<Path> = []
         }
 
         syntheticModule.fragments.add(fragment)

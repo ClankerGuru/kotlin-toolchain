@@ -4,19 +4,16 @@
 
 package org.jetbrains.amper.tasks.artifacts
 
-import org.jetbrains.amper.cli.AmperBuildOutputRoot
+import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.stdlib.io.path.listDirectoryEntriesIfExistsOrEmpty
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.testSuffix
 import org.jetbrains.amper.tasks.artifacts.api.Artifact
 import java.io.Serializable
 import java.nio.file.Path
 import kotlin.io.path.div
-import kotlin.io.path.isDirectory
-import kotlin.io.path.listDirectoryEntries
-import kotlin.io.path.name
-import kotlin.io.path.nameWithoutExtension
 
 /**
  * A base class for all artifact implementations.
@@ -56,6 +53,16 @@ abstract class FragmentScopedArtifact(
     val platforms get() = fragment.platforms
 
     override fun idComponents() = listOf(module.userReadableName, fragmentName)
+}
+
+/**
+ * An artifact is associated with a [module].
+ */
+abstract class ModuleScopedArtifact(
+    buildOutputRoot: AmperBuildOutputRoot,
+    val module: AmperModule,
+) : ArtifactBase(buildOutputRoot) {
+    override fun idComponents() = [module.userReadableName]
 }
 
 /**
@@ -105,54 +112,18 @@ open class CinteropDefFileArtifact(
 ) : FragmentScopedArtifact(buildOutputRoot, fragment)
 
 /**
- * Commonized klib for cinterop.
- */
-open class CinteropCommonizedKlibArtifact(
-    buildOutputRoot: AmperBuildOutputRoot,
-    fragment: Fragment,
-    override val conventionPath: Path? = null,
-) : FragmentScopedArtifact(buildOutputRoot, fragment)
-
-/**
  * A directory that contains compiled cinterop `.klib` files.
- * The directory may be empty.
- *
- * The file tree structure under [path] is implementation-defined and should not be relied upon externally;
- * use [getPathForKlib] and [allKlibs] to interfaces with the underlying klib files.
+ * The directory may be empty/non-existent.
  */
 open class CinteropKlibsArtifact(
     buildOutputRoot: AmperBuildOutputRoot,
     module: AmperModule,
     platform: Platform,
-    override val conventionPath: Path? = null,
+    override val path: Path,
 ) : CompilationScopedArtifact(buildOutputRoot, module, platform, false) {
     init {
         require(platform.isLeaf) { "Only leaf platforms are expected here, got $platform" }
     }
 
-    data class Klib(
-        /** cinterop klib path */
-        val path: Path,
-        /** cinterop name */
-        val name: String,
-        /** A fragment name with which the original `*.def` file is associated. */
-        val defOriginFragmentName: String,
-    )
-
-    fun getPathForKlib(
-        name: String,
-        defOriginFragment: Fragment,
-    ) = path / defOriginFragment.name / "$name.klib"
-
-    fun allKlibs() = path.listDirectoryEntries().flatMap { path ->
-        val fragmentName = path.name
-        if (!path.isDirectory()) return@flatMap []
-        path.listDirectoryEntries("*.klib").map { klibPath ->
-            Klib(
-                path = klibPath,
-                name = klibPath.nameWithoutExtension,
-                defOriginFragmentName = fragmentName,
-            )
-        }
-    }
+    fun allKlibs() = path.listDirectoryEntriesIfExistsOrEmpty("*.klib")
 }

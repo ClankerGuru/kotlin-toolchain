@@ -1,4 +1,4 @@
-package io.github.kotlin.platform
+package org.jetbrains.kotlintoolchain.kmp.sample.platform
 
 import platform.posix.PATH_MAX
 

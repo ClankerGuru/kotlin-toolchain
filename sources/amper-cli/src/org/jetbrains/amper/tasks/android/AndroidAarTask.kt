@@ -5,7 +5,7 @@
 package org.jetbrains.amper.tasks.android
 
 import kotlinx.serialization.json.Json
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
@@ -62,7 +62,8 @@ class AndroidAarTask(
     override val platform: Platform
         get() = Platform.ANDROID
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
         val jarResult = dependenciesResult.filterIsInstance<JvmClassesJarTask.Result>().singleOrNull()
             ?: error("No input classes jar")
 
@@ -109,7 +110,7 @@ class AndroidAarTask(
                             asset.assetsRoots.forEach { assetsRoot ->
                                 this += ZipInput(
                                     path = assetsRoot.path,
-                                    destPathInArchive = assetsDir / assetsRoot.relativePackagingPath,
+                                    destPathInArchive = assetsDir,
                                 )
                             }
                         }

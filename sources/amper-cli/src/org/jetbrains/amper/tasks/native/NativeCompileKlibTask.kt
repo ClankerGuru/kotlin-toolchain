@@ -7,7 +7,7 @@ package org.jetbrains.amper.tasks.native
 import com.github.ajalt.mordant.terminal.Terminal
 import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.AmperProjectTempRoot
+import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.terminal.printCompilationSuccess
 import org.jetbrains.amper.compilation.KotlinArtifactsDownloader
@@ -19,18 +19,20 @@ import org.jetbrains.amper.compilation.serializableKotlinSettings
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.compilation.validSourceFileExtensions
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.extract.cleanDirectory
 import org.jetbrains.amper.engine.BuildTask
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
 import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
+import org.jetbrains.amper.frontend.Fragment
+import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.TaskId
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.toRepository
+import org.jetbrains.amper.frontend.friends
 import org.jetbrains.amper.frontend.isDescendantOf
-import org.jetbrains.amper.frontend.mavenResolveRepositories
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
+import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.SourceRoot
 import org.jetbrains.amper.tasks.TaskOutputRoot
@@ -87,7 +89,9 @@ internal class NativeCompileKlibTask(
         quantifier = Quantifier.AnyOrNone,
     )
 
-    override suspend fun run(dependenciesResult: List<TaskResult>, executionContext: TaskGraphExecutionContext): TaskResult {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
+        val leafFragment = module.leafFragments.single { it.platform == platform && it.isTest == isTest }
         val fragments = module.fragments.filter {
             it.platforms.contains(platform) && it.isTest == isTest
         }
@@ -108,8 +112,13 @@ internal class NativeCompileKlibTask(
                 externalDependencies.sorted().joinToString("\n").prependIndent("  ")
         )
 
-        val compiledModuleDependencies = dependenciesResult
-            .filterIsInstance<Result>()
+        val compileResults = dependenciesResult.filterIsInstance<Result>()
+
+        val friendCompileResults = leafFragment.friends.map { friendFragment ->
+            compileResults.findResultForFragment(friendFragment)
+        }
+
+        val compiledModuleDependencies = compileResults
             .mapNotNull { it.compiledKlib }
             .toList()
 
@@ -120,7 +129,7 @@ internal class NativeCompileKlibTask(
         logger.debug("native compile klib '${module.userReadableName}' -- ${fragments.joinToString(" ") { it.name }}")
 
         val libraryPaths = compiledModuleDependencies + externalDependencies +
-                cinteropKlibs.flatMap { it.allKlibs() }.map { it.path }
+                cinteropKlibs.flatMap { it.allKlibs() }
 
         val additionalSources = additionalKotlinJavaSourceDirs.map { artifact ->
             SourceRoot(
@@ -139,7 +148,7 @@ internal class NativeCompileKlibTask(
             ),
             inputFiles = sources + libraryPaths,
         ) {
-            cleanDirectory(taskOutputRoot.path)
+            taskOutputRoot.path.clean()
 
             // in Kotlin >= 2.2, we need to list all source files (not just dirs)
             val sourceFiles = sources.flatMap { dir ->
@@ -165,6 +174,7 @@ internal class NativeCompileKlibTask(
                 entryPoint = null,
                 libraryPaths = libraryPaths,
                 exportedLibraryPaths = [],
+                friendPaths = friendCompileResults.mapNotNull { it.compiledKlib },
                 fragments = fragments,
                 fragmentPlatforms = setOf(platform),
                 sourceFiles = sourceFiles,
@@ -186,14 +196,20 @@ internal class NativeCompileKlibTask(
         return Result(
             compiledKlib = artifact,
             dependencyKlibs = libraryPaths,
+            fragment = leafFragment,
             taskId = taskName.id,
             platform = platform,
         )
     }
 
+    private fun List<Result>.findResultForFragment(f: Fragment) =
+        firstOrNull { it.fragment == f }
+            ?: error("Compilation result not found for dependency fragment ${f.module.userReadableName}/${f.name}")
+
     class Result(
         val compiledKlib: Path?,
         val dependencyKlibs: List<Path>,
+        val fragment: LeafFragment,
         val taskId: TaskId,
         val platform: Platform,
     ) : TaskResult

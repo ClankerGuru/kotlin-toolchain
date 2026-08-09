@@ -1,4 +1,4 @@
-package io.github.kotlin.fibonacci
+package org.jetbrains.kotlintoolchain.kmp.sample.fibonacci
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
