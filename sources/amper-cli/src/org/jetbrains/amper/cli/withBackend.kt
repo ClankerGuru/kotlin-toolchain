@@ -6,15 +6,24 @@ package org.jetbrains.amper.cli
 
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import org.jetbrains.amper.cli.context.ProjectCliContext
+import org.jetbrains.amper.cli.events.createProgressStatusWidgetSink
+import org.jetbrains.amper.cli.events.createTestRenderingSink
 import org.jetbrains.amper.engine.TaskExecutor
+import org.jetbrains.amper.events.sink.DomainEventFlatteningSink
+import org.jetbrains.amper.events.sink.GlobalEventSink
+import org.jetbrains.amper.events.sink.NoopEventSink
+import org.jetbrains.amper.events.sink.plus
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.tasks.AllRunSettings
 import org.jetbrains.amper.tasks.CinteropGenSettings
+import org.jetbrains.amper.tasks.PackageSettings
+import org.jetbrains.amper.tasks.PublishSettings
+import org.jetbrains.amper.tasks.ios.XcodeBuildSettingsResolution
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import kotlin.contracts.InvocationKind
@@ -23,9 +32,61 @@ import kotlin.contracts.contract
 internal suspend fun <T> withBackend(
     cliContext: ProjectCliContext,
     model: Model,
+    globalEventSink: GlobalEventSink = NoopEventSink,
     runSettings: AllRunSettings = AllRunSettings(),
     cinteropGenSettings: CinteropGenSettings = CinteropGenSettings(),
+    packageSettings: PackageSettings = PackageSettings(),
+    publishSettings: PublishSettings = PublishSettings(),
     includePluginTasks: Boolean = true,
+    xcodeBuildSettingsResolution: XcodeBuildSettingsResolution = XcodeBuildSettingsResolution,
+    taskExecutionMode: TaskExecutor.Mode = TaskExecutor.Mode.FAIL_FAST,
+    block: suspend (AmperBackend) -> T,
+): T {
+    contract {
+        callsInPlace(block, InvocationKind.EXACTLY_ONCE)
+        returnsResultOf(block)
+    }
+
+    return coroutineScope {
+        val backgroundScope = childScope("project background scope")
+
+        try {
+            withBackendWithoutWidget(
+                cliContext = cliContext,
+                model = model,
+                globalEventSink = globalEventSink + createProgressStatusWidgetSink(
+                    terminal = cliContext.terminal,
+                    coroutineScope = backgroundScope,
+                ),
+                runSettings = runSettings,
+                cinteropGenSettings = cinteropGenSettings,
+                packageSettings = packageSettings,
+                publishSettings = publishSettings,
+                includePluginTasks = includePluginTasks,
+                xcodeBuildSettingsResolution = xcodeBuildSettingsResolution,
+                taskExecutionMode = taskExecutionMode,
+                block = block,
+            )
+        } finally {
+            spanBuilder("Await background scope completion").use {
+                // backgroundScope.cancel() would be sufficient because coroutineScope{} would wait,
+                // but by waiting here we can measure the waiting time with telemetry
+                backgroundScope.coroutineContext.job.cancelAndJoin()
+            }
+        }
+    }
+}
+
+internal suspend fun <T> withBackendWithoutWidget(
+    cliContext: ProjectCliContext,
+    model: Model,
+    globalEventSink: GlobalEventSink,
+    runSettings: AllRunSettings = AllRunSettings(),
+    cinteropGenSettings: CinteropGenSettings = CinteropGenSettings(),
+    packageSettings: PackageSettings = PackageSettings(),
+    publishSettings: PublishSettings = PublishSettings(),
+    includePluginTasks: Boolean = true,
+    xcodeBuildSettingsResolution: XcodeBuildSettingsResolution = XcodeBuildSettingsResolution,
     taskExecutionMode: TaskExecutor.Mode = TaskExecutor.Mode.FAIL_FAST,
     block: suspend (AmperBackend) -> T,
 ): T {
@@ -39,30 +100,27 @@ internal suspend fun <T> withBackend(
     //  and does not handle source class names from jul LogRecord
     // JulTinylogBridge.activate()
 
-    return coroutineScope {
-        val backgroundScope = childScope("project background scope")
-        val backend = AmperBackend(
-            context = cliContext,
-            model = model,
-            runSettings = runSettings,
-            cinteropGenSettings = cinteropGenSettings,
-            includePluginTasks = includePluginTasks,
-            taskExecutionMode = taskExecutionMode,
-            backgroundScope = backgroundScope,
-        )
-        try {
-            spanBuilder("Run command with backend").use {
-                block(backend)
-            }
-        } finally {
-            spanBuilder("Await background scope completion").use {
-                // backgroundScope.cancel() would be sufficient because coroutineScope{} would wait,
-                // but by waiting here we can measure the waiting time with telemetry
-                backgroundScope.coroutineContext.job.cancelAndJoin()
-            }
-        }
+    val backend = AmperBackend(
+        context = cliContext,
+        model = model,
+        runSettings = runSettings,
+        cinteropGenSettings = cinteropGenSettings,
+        packageSettings = packageSettings,
+        publishSettings = publishSettings,
+        includePluginTasks = includePluginTasks,
+        xcodeBuildSettingsResolution = xcodeBuildSettingsResolution,
+        taskExecutionMode = taskExecutionMode,
+        globalEventSink = globalEventSink + DomainEventFlatteningSink(
+            sink = createTestRenderingSink(
+                terminal = cliContext.terminal,
+                testRunSettings = runSettings,
+            ),
+        ),
+    )
+    return spanBuilder("Run command with backend").use {
+        block(backend)
     }
 }
 
-private fun CoroutineScope.childScope(name: String): CoroutineScope =
-    CoroutineScope(coroutineContext + SupervisorJob(parent = coroutineContext.job) + CoroutineName(name))
+internal fun CoroutineScope.childScope(name: String): CoroutineScope =
+    CoroutineScope(coroutineContext + Job(parent = coroutineContext.job) + CoroutineName(name))

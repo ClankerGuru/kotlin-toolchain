@@ -244,7 +244,6 @@ Now we have a GUI application!
 
     - [Compose Desktop]({{ examples_base_url }}/compose-desktop)
     - [Compose Android]({{ examples_base_url }}/compose-android)
-    - [Compose iOS]({{ examples_base_url }}/compose-ios)
     - [Compose Multiplatform]({{ examples_base_url }}/compose-multiplatform)
 
 !!! abstract "Related documentation: [Compose Multiplatform](../user-guide/builtin-tech/compose-multiplatform.md)"
@@ -371,13 +370,13 @@ Here is the project structure that we need:
 ```
 ├─ android-app/
 │  ├─ src/
-│  │  ├─ main.kt
-│  │  ╰─ AndroidManifest.xml
+│  │  ├─ AndroidManifest.xml
+│  │  ╰─ MainActivity.kt
 │  ╰─ module.yaml
 ├─ ios-app/
 │  ├─ src/
 │  │  ├─ iosApp.swift
-│  │  ╰─ main.kt
+│  │  ╰─ ViewController.kt
 │  ├─ module.yaml
 │  ╰─ module.xcodeproj
 ├─ jvm-app/
@@ -407,6 +406,8 @@ dependencies:
   - //shared
 
 settings:
+  android:
+    applicationId: com.example.app
   compose:
     enabled: true
 ```
@@ -429,7 +430,7 @@ and add the new platforms and a couple of additional dependencies for Android:
 ```yaml hl_lines="3 9-10 12-15"
 product:
   type: kmp/lib
-  platforms: [ jvm, android, iosArm64, iosSimulatorArm64, iosX64 ]
+  platforms: [ jvm, android, iosArm64, iosSimulatorArm64 ]
 
 dependencies:
   - $compose.foundation: exported
@@ -490,16 +491,16 @@ into `android-app/src` folder, and the [iosApp.swift file]({{ examples_base_url 
 These files bind the Compose UI code with the native application entry points.
 
 Make sure that your project structure looks like this:
-``` hl_lines="4 8"
+``` hl_lines="3 8"
 ├─ android-app/
 │  ├─ src/
-│  │  ├─ main.kt
-│  │  ╰─ AndroidManifest.xml
+│  │  ├─ AndroidManifest.xml
+│  │  ╰─ MainActivity.kt
 │  ╰─ module.yaml
 ├─ ios-app/
 │  ├─ src/
 │  │  ├─ iosApp.swift
-│  │  ╰─ main.kt
+│  │  ╰─ ViewController.kt
 │  ╰─ module.yaml
 ├─ jvm-app/
 ├─ shared/
@@ -569,7 +570,7 @@ Now we will apply these templates to our module files:
 ```yaml title="shared/module.yaml" hl_lines="5-6"
 product:
   type: kmp/lib
-  platforms: [ jvm, android, iosArm64, iosSimulatorArm64, iosX64 ]
+  platforms: [ jvm, android, iosArm64, iosSimulatorArm64 ]
 
 apply:
   - //compose.module-template.yaml
@@ -601,6 +602,10 @@ product: android/app
 apply:
   - //compose.module-template.yaml
   - //app.module-template.yaml
+
+settings:
+  android:
+    applicationId: com.example.app
 ```
 
 ```yaml title="ios-app/module.yaml"

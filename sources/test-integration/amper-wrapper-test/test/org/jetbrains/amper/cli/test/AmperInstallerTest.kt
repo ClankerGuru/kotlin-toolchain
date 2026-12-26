@@ -16,6 +16,7 @@ import org.jetbrains.amper.test.MacOrLinuxOnly
 import org.jetbrains.amper.test.TempDirExtension
 import org.jetbrains.amper.test.WindowsOnly
 import org.junit.jupiter.api.Assumptions
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.RegisterExtension
 import java.nio.file.attribute.PosixFilePermission
@@ -30,6 +31,8 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("slow")
+@Tag("cli-test-group-infra")
 class AmperInstallerTest : AmperCliWithWrapperTestBase() {
     @RegisterExtension
     private val tempDirExtension = TempDirExtension()
@@ -43,16 +46,17 @@ class AmperInstallerTest : AmperCliWithWrapperTestBase() {
             .let { it.setPosixFilePermissions(it.getPosixFilePermissions() + PosixFilePermission.OWNER_EXECUTE) }
         val result = runProcess(
             command = [installer.absolutePathString()],
-            environment = mapOf(
-                "HOME" to testHome.absolutePathString(),
-                "SHELL" to "/bin/bash",
-            ) + baseEnvironmentForWrapper(),
+            configureEnvironment = {
+                put("HOME", testHome.absolutePathString())
+                put("SHELL", "/bin/bash")
+                putAll(baseEnvironmentForWrapper())
+            },
             outputMode = ProcessOutputMode.captureMergedStreams(),
         )
 
         println(result.stdoutAndStderr)
 
-        assertEquals(expected = 0, actual = result.exitCode, "Expected zero exit code")
+        assertEquals(expected = 0, actual = result.exitCode.value, "Expected zero exit code")
 
         assertTrue(message = "Expected kotlin in .local/bin") {
             testHome.resolve(".local/bin/kotlin").isRegularFile()
@@ -74,7 +78,7 @@ class AmperInstallerTest : AmperCliWithWrapperTestBase() {
     @Test
     @WindowsOnly
     fun `installer works in Windows Powershell (Windows default 5_1)`() = runBlocking {
-        `installer works`("powershell.exe", extraEnv = mapOf(
+        `installer works`("powershell.exe", configureEnvironment = {
             // If this test is called from PowerShell Core (pwsh), we need to reset this variable to
             // avoid the Get_FileHash bug exactly like in our wrapper script.
             // See https://github.com/PowerShell/PowerShell/issues/18108#issuecomment-2269703022
@@ -82,8 +86,8 @@ class AmperInstallerTest : AmperCliWithWrapperTestBase() {
             // block for the child process. But if there is an intervening process in the process tree (such as
             // pwsh.exe -> cmd.exe -> powershell.exe), then that fixup isn't applied, and you can end up in a
             // powershell.exe process with an environment block that is appropriate for pwsh.exe, but not you."
-            "PSModulePath" to "",
-        ))
+            put("PSModulePath", "")
+        })
     }
 
     @Test
@@ -95,21 +99,23 @@ class AmperInstallerTest : AmperCliWithWrapperTestBase() {
 
     private suspend fun `installer works`(
         powershell: String,
-        extraEnv: Map<String, String> = emptyMap(),
+        configureEnvironment: MutableMap<String, String>.() -> Unit = {},
     ) {
         val testHome = tempDirExtension.path / "home"
         val result = runProcess(
             command = [powershell, "-File", LocalAmperPublication.installerPs1.absolutePathString()],
-            environment = mapOf(
-                "KOTLIN_CLI_NO_MODIFY_PATH" to "1",
-                "USERPROFILE" to testHome.absolutePathString(),
-            ) + baseEnvironmentForWrapper() + extraEnv,
+            configureEnvironment = {
+                put("KOTLIN_CLI_NO_MODIFY_PATH", "1")
+                put("USERPROFILE", testHome.absolutePathString())
+                putAll(baseEnvironmentForWrapper())
+                configureEnvironment()
+            },
             outputMode = ProcessOutputMode.captureMergedStreams(),
         )
 
         println(result.stdoutAndStderr)
 
-        assertEquals(expected = 0, actual = result.exitCode, "Expected zero exit code")
+        assertEquals(expected = 0, actual = result.exitCode.value, "Expected zero exit code")
 
         assertTrue(message = "Expected kotlin.bat in .local/bin") {
             testHome.resolve(".local/bin/kotlin.bat").isRegularFile()
@@ -119,7 +125,7 @@ class AmperInstallerTest : AmperCliWithWrapperTestBase() {
     }
 
     private suspend fun hasNewPowershell(): Boolean = try {
-        runProcess(command = ["pwsh", "--version"], outputMode = ProcessOutputMode.Discard).exitCode == 0
+        runProcess(command = ["pwsh", "--version"], outputMode = ProcessOutputMode.Discard).exitCode.value == 0
     } catch (_: IOException) {
         false
     }

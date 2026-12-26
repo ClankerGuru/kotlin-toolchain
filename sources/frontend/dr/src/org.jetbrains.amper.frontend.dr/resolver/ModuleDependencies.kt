@@ -34,6 +34,8 @@ import org.jetbrains.amper.dependency.resolution.RootDependencyNodeWithContext
 import org.jetbrains.amper.dependency.resolution.SerializableDependencyNode
 import org.jetbrains.amper.dependency.resolution.SerializableRootDependencyNode
 import org.jetbrains.amper.dependency.resolution.asRootCacheEntryKey
+import org.jetbrains.amper.dependency.resolution.dependencyPaths
+import org.jetbrains.amper.dependency.resolution.distinctBfsSequence
 import org.jetbrains.amper.dependency.resolution.getDependenciesGraphInput
 import org.jetbrains.amper.dependency.resolution.infoSpanBuilder
 import org.jetbrains.amper.frontend.AmperModule
@@ -46,6 +48,8 @@ import org.jetbrains.amper.frontend.allFragmentDependencies
 import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies.Companion.resolveProjectDependencies
 import org.jetbrains.amper.frontend.dr.resolver.flow.Classpath
 import org.jetbrains.amper.frontend.dr.resolver.flow.toResolutionPlatform
+import org.jetbrains.amper.frontend.dr.resolver.swiftpm.SerializableSwiftPMDependencyNodeFromAmperModule
+import org.jetbrains.amper.frontend.dr.resolver.swiftpm.SwiftPMDependencyNodeFromAmperModule
 import org.jetbrains.amper.frontend.fragmentsToDependOnFromOtherModuleFragmentWith
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
@@ -602,7 +606,13 @@ class ModuleDependencies private constructor(
             }
         }
 
-        private fun SerializableDependencyNode.fillNotation(sourceNode: DependencyNodeHolderWithContext) {
+        private fun SerializableDependencyNode.fillNotation(
+            sourceNode: DependencyNodeHolderWithContext,
+            filledNodes: MutableSet<SerializableDependencyNode> = mutableSetOf(),
+        ) {
+            // All nodes of one module have the same children, so this function can reach a node more than one time
+            if (!filledNodes.add(this)) return
+
             val sourceDirectDeps = sourceNode.children.groupBy { it.key }
             this.children.forEach { serializableNode ->
                 when (serializableNode) {
@@ -616,11 +626,15 @@ class ModuleDependencies private constructor(
                     is SerializableModuleDependencyNodeWithModule -> {
                         val sourceNode = sourceDirectDeps[serializableNode.key].resolveCorrespondingSourceNode<ModuleDependencyNodeWithModuleAndContext>(serializableNode)
                         serializableNode.notation = sourceNode.notation
-                        serializableNode.fillNotation(sourceNode)
+                        serializableNode.fillNotation(sourceNode, filledNodes)
                     }
                     is SerializableRootDependencyNode -> {
                         val sourceNode = sourceDirectDeps[serializableNode.key].resolveCorrespondingSourceNode<RootDependencyNodeWithContext>(serializableNode)
-                        serializableNode.fillNotation(sourceNode)
+                        serializableNode.fillNotation(sourceNode, filledNodes)
+                    }
+                    is SerializableSwiftPMDependencyNodeFromAmperModule -> {
+                        val sourceNode = sourceDirectDeps[serializableNode.key].resolveCorrespondingSourceNode<SwiftPMDependencyNodeFromAmperModule>(serializableNode)
+                        serializableNode.notation = sourceNode.notation
                     }
                 }
             }
@@ -679,21 +693,16 @@ class ModuleDependencies private constructor(
         }
 
         /**
-         * Returns a dependencies sequence of the given module in the resolution scope
-         * of the given [platform], [isTest] and [dependencyReason].
+         * Returns a sequence of the transitive dependencies of this module on other local modules in the resolution
+         * scope of the given [platform], [isTest] and [dependencyReason].
+         * External maven dependencies are ignored, only local modules are returned.
          */
-        fun AmperModule.getDependentAmperModules(
+        fun ModuleDependencies.getLocalModuleDependencies(
             isTest: Boolean,
             platform: Platform,
             dependencyReason: ResolutionScope,
-            userCacheRoot: AmperUserCacheRoot,
-            incrementalCache: IncrementalCache,
-            openTelemetry: OpenTelemetry?,
         ): Sequence<AmperModule> {
-            val resolutionSettings = AmperResolutionSettings(userCacheRoot, incrementalCache, openTelemetry)
-            val moduleDependencies = moduleDependencies(resolutionSettings)
-            return moduleDependencies
-                .forPlatform(platform = platform, isTest = isTest)
+            return forPlatform(platform = platform, isTest = isTest)
                 .forScope(scope = dependencyReason)
                 .getModuleDependencies()
         }
@@ -731,6 +740,8 @@ class ModuleDependencies private constructor(
                 .drop(1)
                 .filterIsInstance<ModuleDependencyNodeWithModuleAndContext>()
                 .map { it.module }
+                // Each dependency on a module has its own node
+                .distinct()
         }
 
         /**
@@ -966,6 +977,7 @@ data class AmperResolutionSettings(
      * and the RUNTIME graph will contain all dependencies.
      */
     val includeNonExportedNative: Boolean = true,
+    val includeSwiftPMDependencies: Boolean = false,
 ) {
     val fileCacheBuilder: FileCacheBuilder.() -> Unit = getAmperFileCacheBuilder(userCacheRoot)
 }

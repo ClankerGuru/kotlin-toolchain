@@ -12,16 +12,18 @@ import org.jetbrains.amper.dependency.resolution.GraphSerializableTypesProvider
 import org.jetbrains.amper.dependency.resolution.MavenDependencyNode
 import org.jetbrains.amper.dependency.resolution.MavenDependencyNodeWithContext
 import org.jetbrains.amper.dependency.resolution.MavenDependencyUnspecifiedVersionResolverBase
-import org.jetbrains.amper.dependency.resolution.ResolutionConfigPlain
 import org.jetbrains.amper.dependency.resolution.SerializableDependencyNode
 import org.jetbrains.amper.dependency.resolution.SerializableDependencyNodeConverter
+import org.jetbrains.amper.frontend.dr.resolver.swiftpm.SerializableSwiftPMDependencyNodeFromAmperModule
+import org.jetbrains.amper.frontend.dr.resolver.swiftpm.SwiftPMDependencyNodeFromAmperModuleConverter
 import kotlin.reflect.KClass
 
 // todo (AB) : [AMPER-4905] Extract to separate serialization-specific file
 internal class AmperDrSerializableTypesProvider: GraphSerializableTypesProvider {
     override fun getSerializableConverters() =
         ModuleDependencyNodeWithModuleConverter.converters() +
-                DirectFragmentDependencyNodeConverter.converters()
+                DirectFragmentDependencyNodeConverter.converters() +
+                SwiftPMDependencyNodeFromAmperModuleConverter.converters()
 
     override fun SerializersModuleBuilder.registerPolymorphic() {
         moduleForDependencyNodePlainHierarchy()
@@ -37,6 +39,7 @@ internal class AmperDrSerializableTypesProvider: GraphSerializableTypesProvider 
     fun SerializersModuleBuilder.moduleForDependencyNodeHierarchy(kClass: KClass<in SerializableDependencyNode>) {
         polymorphic(kClass, SerializableModuleDependencyNodeWithModule::class, SerializableModuleDependencyNodeWithModule.serializer())
         polymorphic(kClass, SerializableDirectFragmentDependencyNodeHolder::class, SerializableDirectFragmentDependencyNodeHolder.serializer())
+        polymorphic(kClass, SerializableSwiftPMDependencyNodeFromAmperModule::class, SerializableSwiftPMDependencyNodeFromAmperModule.serializer())
     }
 }
 
@@ -53,7 +56,7 @@ private sealed class ModuleDependencyNodeWithModuleConverter<T: ModuleDependency
         SerializableModuleDependencyNodeWithModule(
             node.moduleName,
             node.isForTests,
-            ResolutionConfigPlain(node.resolutionConfig),
+            node.resolutionConfig.toSerializableReference(graphContext),
             topLevel = node.topLevel,
             graphContext = graphContext,
         )
@@ -98,7 +101,10 @@ class DirectMavenDependencyUnspecifiedVersionResolver: MavenDependencyUnspecifie
         val boms = if (directDependencyParents.isNotEmpty()) {
             // Using BOM from the same module for resolving direct module dependencies
             directDependencyParents
-                .mapNotNull { it.parents.singleOrNull() as? ModuleDependencyNode }
+                // A direct dependency has one parent for each node of its module. These nodes have the same key
+                // and the same children. If the parents aren't the nodes of one module, the graph has an error,
+                // and the dependency gives no BOMs.
+                .mapNotNull { holder -> holder.parents.distinctBy { it.key }.singleOrNull() as? ModuleDependencyNode }
                 .map { parent ->
                     parent.children
                         .filterIsInstance<DirectFragmentDependencyNode>()

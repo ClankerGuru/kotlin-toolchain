@@ -62,7 +62,7 @@ still in the experimental phase, and we cannot guarantee that all scenarios can 
 
 ### How do I report a bug?
 
-Please report problems to our [:jetbrains-youtrack: YouTrack issue tracker](https://youtrack.jetbrains.com/issues/AMPER).
+Please report problems to our [:jetbrains-youtrack: YouTrack issue tracker](https://youtrack.jetbrains.com/issues/KTC).
 Since this project is in the experimental phase, we would also greatly appreciate feedback and suggestions regarding 
 the configuration experience – join our 
 [:material-slack: Slack channel](https://kotlinlang.slack.com/archives/C062WG3A7T8) for discussion.
@@ -121,14 +121,19 @@ See the documentation on the [project layout](user-guide/basics.md#project-layou
 
 ### Is there an automated migration tool?
 
-Not currently, but it's certainly something we’re looking into.
+Yes, for Maven projects: the `./kotlin tool convert-project` command does the bulk of the conversion for you, on a
+best-effort basis. See the [Migrating from Maven](getting-started/migrating-from-maven.md) guide for details.
+
+For Gradle projects, there is no conversion tool at the moment. Gradle build scripts contain arbitrary code, which makes
+it hard to define a proper automatic and deterministic conversion. However, AI agents are quite good at this, especially
+with the [Kotlin Toolchain skills](https://github.com/singleton11/kotlin-toolchain-skills).
 
 ### Feature X is not yet supported, what can I do?
 
 Please let us know about it! We're eager to hear what you're trying to do, because we plan to expand the list of
 supported use cases based on demand.
 Please submit your requests and suggestions in the
-[:jetbrains-youtrack: YouTrack issue tracker](https://youtrack.jetbrains.com/issues/AMPER) or join the
+[:jetbrains-youtrack: YouTrack issue tracker](https://youtrack.jetbrains.com/issues/KTC) or join the
 [:material-slack: Slack channel](https://kotlinlang.slack.com/archives/C062WG3A7T8) for discussions.
 
 ### Can I write a custom task or use a plugin?

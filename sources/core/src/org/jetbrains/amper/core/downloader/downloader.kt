@@ -15,14 +15,21 @@ import io.opentelemetry.api.trace.Span
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import org.jetbrains.amper.concurrency.StripedFileMutexGroup
 import org.jetbrains.amper.concurrency.withLock
 import org.jetbrains.amper.core.AmperUserCacheRoot
+import org.jetbrains.amper.core.readArchiveMetadata
+import org.jetbrains.amper.core.writeArchiveMetadata
+import org.jetbrains.amper.events.OperationScopedEvent
+import org.jetbrains.amper.events.sink.EventSink
 import org.jetbrains.amper.stdlib.hashing.sha256String
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.net.URI
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
@@ -43,6 +50,7 @@ import kotlin.io.path.setLastModifiedTime
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 object Downloader {
 
@@ -65,11 +73,18 @@ object Downloader {
         }
     }
 
+    /**
+     * Downloads the file at [url] into the download cache, and returns the path of the downloaded file.
+     * On a cache hit, the function returns the existing file. The function writes the archive metadata
+     * file again when the metadata file is absent or describes an older archive.
+     */
+    context(sink: EventSink<OperationScopedEvent.ProgressUpdated>)
     suspend fun downloadFileToCacheLocation(
         url: String,
         userCacheRoot: AmperUserCacheRoot,
         infoLog: Boolean = true,
         forceRedownload: Boolean = false,
+        knownContentLengthHint: Long? = null,
     ): Path {
         val target = getTargetFile(userCacheRoot, url)
         fileLocks.withLock(target) {
@@ -89,10 +104,21 @@ object Downloader {
                     logger.warn("Unable to update mtime: $target", t)
                 }
 
+                // updates the metadata file if it is either absent or out-dated
+                try {
+                    val metadata = target.readArchiveMetadata()
+                    if (metadata == null || metadata.size != target.fileSize()) {
+                        target.writeArchiveMetadata()
+                    }
+                } catch (e: IOException) {
+                    logger.warn("Unable to write the archive metadata of $target", e)
+                }
+
                 return target
             }
 
             if (infoLog) {
+                // TODO: Stop doing this for interactive terminal sessions
                 logger.info("Downloading $url to ${target.pathString}")
             }
 
@@ -107,13 +133,29 @@ object Downloader {
                     // Add a hook, so interruption won't leave garbage files.
                     tempFile.toFile().deleteOnExit()
                     target.parent.createDirectories()
+                    val timeSource = TimeSource.Monotonic
                     try {
+                        val progressTracker = DownloadProgressTracker(sink, timeSource)
+                        knownContentLengthHint?.let {
+                            // Will be overridden if available later from the response, otherwise will stay.
+                            progressTracker.onDownload(bytesReceived = 0L, contentLength = knownContentLengthHint)
+                        }
                         val response = archivesDownloadClient.prepareGet(url) {
                             // we manually handle errors below
                             expectSuccess = false
+                            onDownload { receivedBytes, contentLength ->
+                                progressTracker.onDownload(receivedBytes, contentLength)
+                            }
                         }.execute {
                             coroutineScope {
-                                it.bodyAsChannel().copyAndClose(writeChannel(tempFile))
+                                val progressJob = launch {
+                                    progressTracker.run()
+                                }
+                                try {
+                                    it.bodyAsChannel().copyAndClose(writeChannel(tempFile))
+                                } finally {
+                                    progressJob.cancelAndJoin()
+                                }
                             }
                             it
                         }
@@ -125,6 +167,7 @@ object Downloader {
 
                         checkContentLength(response, url, tempFile)
                         tempFile.moveTo(target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                        target.writeArchiveMetadata()
                     } catch (httpException: HttpStatusException) {
                         if (httpException.statusCode == 404) {
                             // do not retry 404
@@ -142,7 +185,7 @@ object Downloader {
         }
     }
 
-    private fun getTargetFile(cacheRoot: AmperUserCacheRoot, uriString: String): Path {
+    internal fun getTargetFile(cacheRoot: AmperUserCacheRoot, uriString: String): Path {
         val lastNameFromUri = uriString.substringAfterLast('/')
         val hashString = "${uriString}V${DOWNLOAD_CODE_VERSION}".sha256String().take(10)
         return cacheRoot.downloadCache.resolve("${hashString}-${lastNameFromUri}")

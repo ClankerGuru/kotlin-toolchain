@@ -16,14 +16,14 @@ dependencies:
   - //my-other-module #(1)!
   - org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1 #(2)!
   - $libs.apache.commons.lang3 #(3)!
-  - $kotlin.reflect #(4)!
+  - $compose.ui #(4)!
 ```
 
 1. Dependency on another module of the project (see [Module dependencies](#module-dependencies)).
 2. Dependency on an external Maven library, with the provided coordinates (see [External Maven dependencies](#external-maven-dependencies)).
 3. Dependency on a library from the project's [Library Catalog](#library-catalogs).
 4. Dependency on a library from a built-in [Library Catalog](#library-catalogs)
-   (in this case, the catalog brought by the Kotlin "toolchain").
+   (in this case, the `$compose` catalog brought by the Compose "toolchain").
 
 ### Module dependencies
 
@@ -103,9 +103,36 @@ If you need to customize the repositories, see [Managing Maven repositories](#ma
 [^2]: If you're not familiar with Maven repositories, check out Maven's
 [Introduction to repositories :fontawesome-solid-external-link:](https://maven.apache.org/guides/introduction/introduction-to-repositories.html).
 
+#### Classifiers and packaging types
+
+Maven coordinates can be extended with a classifier and a packaging type, using the notation
+`group:artifact:version:classifier@packagingType`. Both additions are optional.
+
+A classifier picks one of several artifacts published under the same coordinates, for example, a platform-specific
+build. A packaging type picks the kind of artifact to fetch, for example, an executable, an Android library, or an
+archive, instead of the default library archive (jar).
+
+The packaging type only plays a role for libraries published in the Maven format alone, and the kind of artifact to
+fetch is determined as follows:
+
+* the type you declare in the coordinates wins;
+* otherwise, the type the library declares for itself in the pom.xml is used;
+* if neither declares one, a regular library archive is expected.
+
+Declaring the type `pom` means that only the library's descriptor is used and no artifact is fetched, which is handy
+for libraries that merely aggregate other dependencies. Conversely, a library that declares that type for itself 
+in the pom.xml still contributes its regular jar artifact when it publishes one 
+(and it is not an error when it doesn't).
+
+Declaring a packaging type doesn't turn the dependency into an artifact-only dependency: 
+transitive dependencies keep being resolved as usual.
+
+Libraries published with Gradle metadata describe their artifacts themselves, so declaring a packaging type has no
+effect on them.
+
 ### Catalog dependencies
 
-See [Library Catalogs](#library-catalogs).
+See [Library Catalogs](#library-catalogs) below.
 
 ### Transitivity and scope
 
@@ -153,7 +180,7 @@ By default, the scope is `all`. You can restrict a dependency's scope as follows
 
 #### Transitivity
 
-By default, dependencies of your module are not added to the compilation of dependent modules.
+By default, the dependencies of your module are not added to the compilation of dependent modules.
 In the following setup, `app` cannot directly use Ktor classes in its code:
 
 <div class="grid" markdown>
@@ -310,10 +337,10 @@ This section describes the default repositories and how to configure more.
 
 ### Default repositories
 
-| Name                        | URL                                                      |
-|-----------------------------|----------------------------------------------------------|
-| Maven Central               | `https://repo1.maven.org/maven2`                         |
-| Google                      | `https://maven.google.com`                               |
+| Name          | ID             | URL                              |
+|---------------|----------------|----------------------------------|
+| Maven Central | `mavenCentral` | `https://repo1.maven.org/maven2` |
+| Google        | `mavenGoogle`  | `https://maven.google.com`       |
 
 ### Adding repositories
 
@@ -330,6 +357,45 @@ repositories:
 1. When using just a string, it is used as both the `url` and `id` of the repository.
 2. When only the `url` is set, the `id` defaults to the URL. This is equivalent to just using the URL string without the `url:` key.
 3. You can use a custom `id` that is different from the URL by specifying the `id:` key explicitly.
+
+### Overriding or disabling default repositories
+
+Declaring a repository with the `id` of a [default one](#default-repositories) replaces it.
+This is how you point Maven Central or Google at a company mirror, or add credentials to them:
+
+```yaml title="module.yaml"
+repositories:
+  - id: mavenCentral
+    url: https://repo.mycompany.com/maven-central-mirror
+    credentials:
+      file: creds.properties
+      usernameKey: username
+      passwordKey: password
+```
+
+Setting `resolve: false` on such an entry disables the default repository instead of replacing it, so dependencies are
+never looked up there:
+
+```yaml title="module.yaml"
+repositories:
+  - id: mavenGoogle
+    url: https://maven.google.com #(1)!
+    resolve: false
+```
+
+1. The `url` is always required, even for a repository that is only disabled.
+
+### The local Maven repository
+
+Use the special `mavenLocal` URL to resolve dependencies from your local Maven repository:
+
+```yaml title="module.yaml"
+repositories:
+  - mavenLocal
+```
+
+This is handy to consume libraries that you install locally, for example while testing them before a release.
+The same URL can also be used to [publish](publishing/libraries.md#publishing-to-the-local-maven-repository) into it.
 
 ### Authentication
 
@@ -387,3 +453,125 @@ The effects are the following:
       - $libs.ktor.client.core
     ```
     </div>
+
+## SwiftPM dependencies
+
+[Multiplatform modules](../user-guide/multiplatform.md) with Apple platforms can import Objective-C APIs from
+Objective-C and Swift code using SwiftPM dependencies:
+
+```yaml
+product: ios/app
+
+dependencies:
+  - swiftPackage:
+      repository: "https://github.com/firebase/firebase-ios-sdk.git"
+      version: "12.17.0"
+      products: [ "FirebaseAnalytics" ]
+```
+
+The list of products available in the package can often be found in the Package documentation or in the 
+[Package.swift file](https://github.com/firebase/firebase-ios-sdk/blob/33a468adfdb75b53f05a37e7c886ca7c962b5c17/Package.swift#L43).
+
+SwiftPM integration is based on importing Clang modules using [native interop](../user-guide/advanced/native-interop.md). 
+The import mechanism automatically discovers Clang modules in specified Swift packages and makes all 
+available modules accessible to Kotlin code — similar to how API visibility works in Swift and Objective-C.
+
+Imported Objective-C APIs are contained in namespaces that start with the `swiftPMImport` prefix and end with the module 
+name:
+
+```kotlin
+// app/src/app.kt
+import swiftPMImport.app.FIRAnalytics
+import swiftPMImport.app.FIRApp
+```
+
+### Set platform constraints
+
+Some SwiftPM dependencies may not compile or provide valid APIs for all Apple platforms in your module. For example, the 
+Google Maps SDK currently only supports iOS targets. In this case add the SwiftPM dependency to a specific `dependencies`
+block:
+
+```yaml
+product:
+  type: kmp/lib
+  platforms: [iosSimulatorArm64, iosArm64, macosArm64]
+
+dependencies@ios:
+  - swiftPackage:
+      repository: "https://github.com/googlemaps/ios-maps-sdk.git"
+      version: "10.6.0"
+      products: [ "GoogleMaps" ]
+```
+
+The shorthand notation for the version means a [strict version](https://docs.swift.org/swiftpm/documentation/packagedescription/package/dependency/package(url:exact:)/#discussion) 
+of dependency will apply. Other types of dependencies can be specified using the `type` property:
+```yaml
+  - swiftPackage:
+      repository: "https://github.com/googlemaps/ios-maps-sdk.git"
+      version: 
+        value: "10.6.0" # or branch_foo / revision_sha
+        type: from # or branch / revision
+```
+
+### Importing local Swift packages
+
+The SwiftPM import mechanism also allows importing Swift packages from the local file system.
+
+```yaml
+product: ios/app
+
+dependencies:
+  - localSwiftPackage:
+      path: /path/to/CryptoKitWrapper
+      products: [ "CryptoKitWrapper" ]
+```
+
+Such packages can be useful to wrap APIs only accessible in Swift:
+
+```swift
+// /path/to/CryptoKitWrapper/Sources/CryptoKitWrapper/CryptoKitWrapper.swift
+// CryptoKit is a system library with Swift APIs that are not accessible to Objective-C
+import CryptoKit
+import Foundation
+
+@objc public class CryptoKitWrapper: NSObject {
+    @objc public static func sha256(data: NSData) -> NSString {
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() as NSString
+    }
+}
+```
+
+and called in Kotlin/Native code:
+
+```kotlin
+// src@apple/sha256.kt
+import kotlinx.cinterop.ExperimentalForeignApi
+import platform.Foundation.NSString
+import platform.Foundation.NSUTF8StringEncoding
+import platform.Foundation.dataUsingEncoding
+import swiftPMImport.lib.CryptoKitWrapper
+
+fun sha256(value: String): String {
+    @OptIn(ExperimentalForeignApi::class)
+    return CryptoKitWrapper.sha256WithData(
+        (value as NSString).dataUsingEncoding(NSUTF8StringEncoding)!!
+    )
+}
+```
+
+### Publishing libraries with SwiftPM dependencies
+
+When a [published library](publishing/libraries.md) declares SwiftPM dependencies, they are published alongside its artifacts so
+that consumers of the library know which Swift packages they have to fetch and link. Nothing needs to be configured for
+this: the SwiftPM dependencies of the library are described in an additional `-swiftpm-metadata.json` artifact, in the
+same format as the one published by the Kotlin Gradle Plugin.
+
+Only the SwiftPM dependencies declared by the library itself are published. The ones declared by their own dependencies 
+are published by those dependencies and are collected by walking the whole dependency graph.
+
+!!! warning "Libraries depending on local Swift packages can only be published to the local Maven repository"
+    [Local Swift packages](#importing-local-swift-packages) are published as the absolute path they had on the
+    publishing machine, so only consumers building on that same machine could resolve them reliably. This is why a library that
+    depends on local Swift packages can only be published to the local Maven repository (`mavenLocal`), which is
+    machine-local as well. Publishing it to any other repository fails with an error, so use remote packages in
+    libraries that you share with others.

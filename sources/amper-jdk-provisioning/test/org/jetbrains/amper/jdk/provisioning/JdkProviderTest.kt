@@ -5,22 +5,38 @@
 package org.jetbrains.amper.jdk.provisioning
 
 import org.jetbrains.amper.core.AmperUserCacheRoot
+import org.jetbrains.amper.core.downloader.amperHttpClient
+import org.jetbrains.amper.events.sink.NoopEventSink
+import org.jetbrains.amper.frontend.schema.JdkSelectionMode
 import org.jetbrains.amper.frontend.schema.JvmDistribution
 import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.jdks.IjJdkFamily
+import org.jetbrains.amper.jdks.IjJdkOs
+import org.jetbrains.amper.jdks.fetchIjJdks
+import org.jetbrains.amper.problems.reporting.CollectingProblemReporter
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.TempDirExtension
 import org.jetbrains.amper.test.runTestWithMdc
 import org.junit.jupiter.api.Assumptions.assumeFalse
+import org.junit.jupiter.api.extension.ExtendWith
 import org.junit.jupiter.api.extension.RegisterExtension
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import uk.org.webcompere.systemstubs.environment.EnvironmentVariables
+import uk.org.webcompere.systemstubs.jupiter.SystemStubsExtension
+import java.nio.file.Path
+import kotlin.io.path.createDirectories
+import kotlin.io.path.createFile
 import kotlin.io.path.div
 import kotlin.io.path.exists
+import kotlin.io.path.pathString
+import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.minutes
@@ -49,15 +65,23 @@ class JdkProviderTest {
             "there is no Dragonwell JDK for macOS ARM64",
         )
 
+        val ijJdks = amperHttpClient.fetchIjJdks()
+
         // assertValidJdk already checks that the detected distribution in the provisioned JDK actually matches the
         // requested one (because it's the only one in the list in this test case).
         assertValidJdk(
             JdkProvisioningCriteria(
-                // there is no Dragonwell JDK 25 yet
                 majorVersion = when (distribution) {
-                    JvmDistribution.AlibabaDragonwell -> 21
-                    // TODO: AMPER-5202 Oracle OpenJDK 25 is not provided by the list from JetBrains
-                    JvmDistribution.OracleOpenJdk -> 26
+                    // Only the latest Oracle OpenJDK is provided in the list from JetBrains, so we use that version
+                    JvmDistribution.OracleOpenJdk -> ijJdks
+                        .filter { it.vendor.lowercase() == "oracle" && it.product.lowercase() == "openjdk" }
+                        .maxOf { it.jdkVersionMajor }
+                    // See IDEA-395239. The JDK list seems to lack the Microsoft JDK 25 for macOS and Windows
+                    // This is most likely because Microsoft hasn't released those OS variants for the last patch, and
+                    // IntelliJ's list doesn't provide the last patch per OS.
+                    JvmDistribution.Microsoft -> ijJdks
+                        .filter { family -> family.vendor.lowercase() == "microsoft" && family.hasPackageForCurrentOs() }
+                        .maxOf { it.jdkVersionMajor }
                     else -> 25
                 },
                 distributions = listOf(distribution),
@@ -68,6 +92,14 @@ class JdkProviderTest {
                 },
             )
         )
+    }
+
+    private fun IjJdkFamily.hasPackageForCurrentOs(): Boolean = packages.any { it.os.toOsFamily() == OsFamily.current }
+
+    private fun IjJdkOs.toOsFamily() = when (this) {
+        IjJdkOs.Windows -> OsFamily.Windows
+        IjJdkOs.MacOS -> OsFamily.MacOs
+        IjJdkOs.Linux -> OsFamily.Linux
     }
 
     /**
@@ -171,6 +203,79 @@ class JdkProviderTest {
         )
     }
 
+    @ExtendWith(SystemStubsExtension::class)
+    @Test
+    fun provisionJdk_reportsInvalidJavaHome(environmentVariables: EnvironmentVariables) =
+        runTestWithMdc(timeout = 10.minutes) {
+            assertJavaHomeRejected(
+                environmentVariables = environmentVariables,
+                javaHome = "not-a-valid-path",
+                expectedProblemMessage = "`JAVA_HOME` is set to a path that does not exist: not-a-valid-path",
+            )
+        }
+
+    /**
+     * A JRE has a `release` file and a `bin/java` executable, but no `bin/javac`, so it cannot be used to compile.
+     */
+    @ExtendWith(SystemStubsExtension::class)
+    @Test
+    fun provisionJdk_reportsJavaHomePointingToJre(environmentVariables: EnvironmentVariables) =
+        runTestWithMdc(timeout = 1.minutes) {
+            val jreHome = createFakeJreHome(majorVersion = 21)
+            assertJavaHomeRejected(
+                environmentVariables = environmentVariables,
+                javaHome = jreHome.pathString,
+                expectedProblemMessage = "`JAVA_HOME` does not point to a valid JDK, `bin/javac(.exe)` is missing. " +
+                        "Maybe the path points to a JRE instead: ${jreHome.pathString}",
+            )
+        }
+
+    /**
+     * Creates a directory that looks like a JRE home: it has a valid `release` file and a `bin/java` executable, but
+     * no `bin/javac` executable.
+     */
+    private fun createFakeJreHome(majorVersion: Int): Path {
+        val jreHome = (tempDirExtension.path / "fake-jre").createDirectories()
+        (jreHome / "bin").createDirectories().resolve("java").createFile()
+        (jreHome / "release").writeText(
+            """
+                IMPLEMENTOR="Eclipse Adoptium"
+                JAVA_VERSION="$majorVersion.0.1"
+            """.trimIndent()
+        )
+        return jreHome
+    }
+
+    /**
+     * Asserts that the JDK in the given [javaHome] is rejected with a single problem with the given
+     * [expectedProblemMessage], and that no JDK can be provided in [JdkSelectionMode.javaHome] mode.
+     */
+    private suspend fun assertJavaHomeRejected(
+        environmentVariables: EnvironmentVariables,
+        javaHome: String,
+        expectedProblemMessage: String,
+    ) {
+        environmentVariables["JAVA_HOME"] = javaHome
+        val collectingProblemReporter = CollectingProblemReporter()
+        val jdkResult = context(collectingProblemReporter, NoopEventSink) {
+            createTestJdkProvider().getJdk(
+                criteria = JdkProvisioningCriteria(majorVersion = 21),
+                selectionMode = JdkSelectionMode.javaHome,
+            )
+        }
+        val problems = collectingProblemReporter.problems
+        assertEquals(1, problems.size, "Expected a single problem about the invalid JAVA_HOME, got ${problems.size}:\n" +
+                problems.joinToString("\n") { it.message })
+        val problem = problems.single()
+        assertIs<InvalidJavaHome>(problem)
+        assertEquals(javaHome, problem.javaHomeValue)
+        assertEquals(expectedProblemMessage, problem.message)
+        assertEquals(
+            JdkResult.Failure("JDK selection mode is set to `javaHome` but `JAVA_HOME` is invalid"),
+            jdkResult,
+        )
+    }
+
     @Test
     fun provisionJdk_failsWithNoResults() = runTestWithMdc(timeout = 3.minutes) {
         val criteria = JdkProvisioningCriteria(
@@ -179,7 +284,7 @@ class JdkProviderTest {
             operatingSystems = listOf(OsFamily.Windows), // no Corretto 11 for Windows ARM
             architectures = listOf(Arch.Arm64),
         )
-        val jdkResult = createTestJdkProvider().provisionJdk(criteria)
+        val jdkResult = context(NoopEventSink) { createTestJdkProvider().provisionJdk(criteria) }
         val failureMessage = """
             Could not find any JDK that match the criteria:
               - Major version: 11
@@ -194,7 +299,7 @@ class JdkProviderTest {
      * Asserts a JDK can be provisioned, that it is a valid JDK, and that it matches the criteria used to provision it.
      */
     private suspend fun assertValidJdk(jdkProvisioningCriteria: JdkProvisioningCriteria) {
-        val jdk = when (val jdkResult = createTestJdkProvider().provisionJdk(jdkProvisioningCriteria)) {
+        val jdk = when (val jdkResult = context(NoopEventSink) { createTestJdkProvider().provisionJdk(jdkProvisioningCriteria) }) {
             is JdkResult.Failure -> fail("JDK should be resolved successfully but failed with: ${jdkResult.message}")
             is JdkResult.Success -> jdkResult.jdk
         }

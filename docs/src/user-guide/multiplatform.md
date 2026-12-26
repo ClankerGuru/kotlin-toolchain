@@ -31,21 +31,21 @@ common
      │   ╰─ mingwX64
      ├─ apple
      │   ├─ macos
-     │   │   ├─ macosX64
+     │   │   ├─ macosX64 (deprecated)
      │   │   ╰─ macosArm64
      │   ├─ ios
      │   │   ├─ iosArm64
      │   │   ├─ iosSimulatorArm64
      │   │   ╰─ iosX64
      │   ├─ watchos
-     │   │   ├─ watchosArm32
+     │   │   ├─ watchosArm32 (deprecated)
      │   │   ├─ watchosArm64
      │   │   ├─ watchosDeviceArm64
      │   │   ╰─ watchosSimulatorArm64
      │   ╰─ tvos
      │       ├─ tvosArm64
      │       ├─ tvosSimulatorArm64
-     │       ╰─ tvosX64
+     │       ╰─ tvosX64 (deprecated)
      ╰─ androidNative
          ├─ androidNativeArm32
          ├─ androidNativeArm64
@@ -83,8 +83,8 @@ We'll see in the next sections how these directories and settings interact.
 
 ## Module layout
 
-Here is an overview of what the layout of a multiplatform module looks like when `jvm`, `iosArm64`, `iosSimulatorArm64`,
-and `iosX64` platforms are enabled:
+Here is an overview of what the layout of a multiplatform module looks like when `jvm`, `iosArm64`, and 
+`iosSimulatorArm64` platforms are enabled:
 
 --8<-- "includes/module-layouts/kmp-lib.md"
 
@@ -245,7 +245,7 @@ product:
 settings:
   # Kotlin toolchain settings that are used for both platforms
   kotlin:
-    languageVersion: 1.8
+    languageVersion: 2.3
 
   # Android-specific settings are used only when building for android
   android:
@@ -267,9 +267,10 @@ product: android/app
 
 settings@android:    # settings to be used for Android target platform
   android:           # Android toolchain settings
+    applicationId: com.example.app
     compileSdk: 33
   kotlin:        # Kotlin toolchain settings
-    languageVersion: 1.8
+    languageVersion: 2.3
 ```
 
 Luckily, there should rarely be a need for such a configuration.
@@ -280,9 +281,10 @@ product: android/app
 
 settings:
   android:           # Android toolchain settings
+    applicationId: com.example.app
     compileSdk: 33
   kotlin:        # Kotlin toolchain settings
-    languageVersion: 1.8
+    languageVersion: 2.3
 ```
 
 For settings with the `@platform`-qualifiers, the [propagation rules](#dependencysettings-propagation) apply.
@@ -295,7 +297,7 @@ product:
 
 settings:           # common toolchain settings
   kotlin:           # Kotlin toolchain
-    languageVersion: 1.8
+    languageVersion: 2.4
     freeCompilerArgs: [x]
   android:              # Android toolchain
     compileSdk: 33
@@ -305,7 +307,7 @@ settings@android:   # specialization for Android platform
 
 settings@ios:       # specialization for all iOS platforms
   kotlin:           # Kotlin toolchain
-    languageVersion: 1.9
+    languageVersion: 2.3
     freeCompilerArgs: [y]
 
 settings@iosArm64:  # specialization for iOS arm64 platform 
@@ -318,7 +320,7 @@ The effective settings are:
 ```yaml 
 settings@android:
   kotlin:
-    languageVersion: 1.8   # from settings:
+    languageVersion: 2.4   # from settings:
     freeCompilerArgs: [x]  # from settings:
   compose: enabled         # from settings@android:
   android:                
@@ -327,13 +329,13 @@ settings@android:
 ```yaml 
 settings@iosArm64:
   kotlin:
-    languageVersion: 1.9      # from settings@ios:
+    languageVersion: 2.3      # from settings@ios:
     freeCompilerArgs: [x, y]  # merged from settings: and settings@ios:
 ```
 ```yaml 
 settings@iosSimulatorArm64:
   kotlin:
-    languageVersion: 1.9      # from settings@ios:
+    languageVersion: 2.3      # from settings@ios:
     freeCompilerArgs: [x, y, z]  # merged from settings: and settings@ios: and settings@iosArm64:
 ```
 
@@ -345,7 +347,7 @@ Common `dependencies:` and `settings:` are automatically propagated to the platf
 - Scalar values (strings, numbers etc.) are overridden by more specialized `@platform`-sections.
 - Mappings and lists are appended.
 
-Think of the rules like adding merging Java/Kotlin Maps.
+Think of the rules like adding to Java/Kotlin Maps.
 
 ## Interoperability between languages
 

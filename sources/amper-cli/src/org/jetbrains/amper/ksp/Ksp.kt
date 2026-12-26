@@ -16,6 +16,7 @@ import org.jetbrains.amper.processes.runJava
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.file.Path
+import kotlin.io.path.createDirectories
 import kotlin.io.path.pathString
 import kotlin.io.path.relativeTo
 
@@ -37,6 +38,7 @@ internal class Ksp(
         processorClasspath: List<Path>,
         config: KspConfig,
         tempRoot: AmperProjectTempRoot,
+        jvmTempDir: Path,
     ) {
         val workingDir = config.projectBaseDir
 
@@ -51,15 +53,6 @@ internal class Ksp(
         }
         val args = config.toCommandLineOptions(workingDir, legacyListMode) + processorClasspathStr
 
-        // KSP uses some restrictive APIs inside
-        // Since Java 25, we need to explicitly allow them
-        val jvmArgs = if (jdk.majorVersion >= 25) {
-            listOf(
-                "--enable-native-access=ALL-UNNAMED",
-                "--sun-misc-unsafe-memory-access=allow",
-            )
-        } else emptyList()
-
         logger.debug("ksp {} {}", compilationType, args)
         val result = processRunner.runJava(
             jdk = jdk,
@@ -69,10 +62,25 @@ internal class Ksp(
             programArgs = args,
             argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
             outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger, prefix = "[ksp] ")),
-            jvmArgs = jvmArgs,
+            jvmArgs = buildList {
+                // Processors are third-party code, and some of them leave files in the JVM-provided temp dir or delete
+                // files they don't own.
+                // Giving each KSP process its own temp dir avoids interference between concurrent KSP processes
+                // (see the doc of KspOutputPaths.jvmTempDir).
+                add("-Djava.io.tmpdir=${jvmTempDir.createDirectories().pathString}")
+
+                // KSP uses some Unsafe APIs inside (because it depends on AA, thus IntelliJ)
+                // Since Java 25, we need to explicitly allow them.
+                // They should eventually fix the actual usage inside. This is tracked over there:
+                // https://github.com/google/ksp/issues/2753
+                if (jdk.majorVersion >= 25) {
+                    add("--enable-native-access=ALL-UNNAMED")
+                    add("--sun-misc-unsafe-memory-access=allow")
+                }
+            },
         )
         // Note: KSP fails automatically with exit code 1 if any error log is present
-        if (result.exitCode != 0) {
+        if (result.exitCode.value != 0) {
             userReadableError("KSP execution failed with exit code ${result.exitCode} (see errors above)")
         }
     }

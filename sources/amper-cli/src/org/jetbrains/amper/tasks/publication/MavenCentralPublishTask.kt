@@ -7,46 +7,58 @@ package org.jetbrains.amper.tasks.publication
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.downloader.amperHttpClient
+import org.jetbrains.amper.engine.ExecutionPool
+import org.jetbrains.amper.engine.ModuleTaskName
 import org.jetbrains.amper.engine.PublishTask
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
+import org.jetbrains.amper.frontend.MAVEN_CENTRAL_REPOSITORY_ID
+import org.jetbrains.amper.frontend.doCapitalize
 import org.jetbrains.amper.frontend.publishingSettings
 import org.jetbrains.amper.frontend.schema.PublishingMode
 import org.jetbrains.amper.mavencentral.DeploymentState
 import org.jetbrains.amper.mavencentral.PublisherPortalClient
+import org.jetbrains.amper.mavencentral.PublisherPortalClient.Companion.MAVEN_CENTRAL_API_URL_BASE_DEFAULT
 import org.jetbrains.amper.mavencentral.PublishingType
 import org.jetbrains.amper.mavencentral.UserToken
 import org.jetbrains.amper.mavencentral.pollStatus
 import org.jetbrains.amper.tasks.EmptyTaskResult
-import org.jetbrains.amper.tasks.TaskResult
+import org.jetbrains.amper.tasks.native.swiftpm.checkNoPublishedLocalSwiftPackages
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.slf4j.LoggerFactory
 import kotlin.time.Duration.Companion.milliseconds
 
-private const val MAVEN_CENTRAL_REPOSITORY_ID = "mavenCentral"
+private const val MAVEN_CENTRAL_API_URL_BASE_ENV = "KOTLIN_TOOLCHAIN_MAVEN_CENTRAL_API_URL"
 
 class MavenCentralPublishTask(
-    override val taskName: TaskName,
+    override val taskName: Name,
     override val module: AmperModule,
-) : PublishTask {
+    private val bundleDependency: TaskDependency<PrepareMavenCentralBundleTask.Result>,
+) : PublishTask<EmptyTaskResult> {
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
+
     override val targetRepositoryId = MAVEN_CENTRAL_REPOSITORY_ID
+
+    override val publishesToLocalRepository = false
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(
-        dependenciesResult: List<TaskResult>,
-    ): TaskResult {
-        val zipBundle = dependenciesResult.filterIsInstance<PrepareMavenCentralBundleTask.Result>()
-            .singleOrNull()
-            ?.mavenCentralZipBundle
-            ?: error("Expected single MavenCentralPackageTask.Result from task dependencies")
+    override suspend fun run(): EmptyTaskResult {
+        // The 'publish' command checks this upfront to fail fast, but this task can also be run directly.
+        module.checkNoPublishedLocalSwiftPackages(targetRepositoryId)
+
+        val zipBundle = bundleDependency.result.mavenCentralZipBundle
 
         val publisherPortalClient = PublisherPortalClient(
             httpClient = amperHttpClient,
             userToken = getMavenCentralToken(),
+            apiUrlBase = System.getenv(MAVEN_CENTRAL_API_URL_BASE_ENV)
+                ?.takeIf { it.isNotBlank() } ?: MAVEN_CENTRAL_API_URL_BASE_DEFAULT
         )
 
         logger.info("Uploading Maven Central bundle for module `${module.userReadableName}`…")
@@ -131,4 +143,10 @@ class MavenCentralPublishTask(
         }
         return UserToken.from(username, password)
     }
+
+    class Name(module: AmperModule) : ModuleTaskName<EmptyTaskResult>(
+        module = module,
+        internalName = "publishTo${MAVEN_CENTRAL_REPOSITORY_ID.doCapitalize()}",
+        operationMoniker = "publishing to `$MAVEN_CENTRAL_REPOSITORY_ID`",
+    )
 }

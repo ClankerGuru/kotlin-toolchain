@@ -7,12 +7,14 @@ apply:
   - //sources/used-in-idea.module-template.yaml
 
 dependencies:
+  - //sources/libraries/stdlib-extended
+  - $kotlin.serialization.json
   - $libs.ktor.client.core
   - $libs.xz
 
 test-dependencies:
-  - $libs.ktor.client.cio
+  - $libs.ktor.client.java: runtime-only
 
 settings:
   kotlin:
-    serialization: json
+    serialization: enabled

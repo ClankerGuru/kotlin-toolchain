@@ -1,0 +1,14 @@
+product: jvm/lib
+
+description: Node.js provisioning for the Kotlin Toolchain.
+
+apply:
+  - //sources/common.module-template.yaml
+
+dependencies:
+  - //sources/amper-events: exported
+  - //sources/core
+  - //sources/libraries/stdlib-extended 
+  - //sources/libraries/system-info
+  - //sources/libraries/telemetry
+  - $libs.opentelemetry.api

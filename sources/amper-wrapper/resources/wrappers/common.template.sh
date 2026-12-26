@@ -9,6 +9,9 @@ download_and_extract() {
   cache_dir="$5"
   extract_dir="$6"
   show_banner_on_cache_miss="$7"
+  # Optional name of a function to run on the extracted files before the extraction dir is marked as complete.
+  # It is called with the extraction directory as single argument.
+  post_process="${8:-}"
 
   if [ -e "$extract_dir/.flag" ] && [ "$(cat "$extract_dir/.flag")" = "${file_sha}" ]; then
     # Everything is up-to-date in $extract_dir, do nothing
@@ -21,6 +24,7 @@ download_and_extract() {
   short_sha=$(echo "$file_sha" | cut -c1-32) # cannot use the ${short_sha:0:32} syntax in regular /bin/sh
   download_lock_file="$cache_dir/download-${short_sha}.lock"
   process_lock_file="$cache_dir/download-${short_sha}.$$.lock"
+  temp_file="$cache_dir/download-${short_sha}.$$.bin"
   echo $$ >"$process_lock_file"
   while ! ln "$process_lock_file" "$download_lock_file" 2>/dev/null; do
     lock_owner=$(cat "$download_lock_file" 2>/dev/null || true)
@@ -38,8 +42,14 @@ download_and_extract() {
     fi
   done
 
-  # shellcheck disable=SC2064
-  trap "rm -f \"$download_lock_file\"" EXIT
+
+  # An extraction left half-done must never keep the .flag file, which marks $extract_dir as complete: subsequent runs
+  # would skip the extraction and use the broken directory.
+  cleanup_incomplete_provisioning() {
+    rm -f "$download_lock_file" "$temp_file"
+    rm -rf "$extract_dir"
+  }
+  trap cleanup_incomplete_provisioning EXIT
   rm -f "$process_lock_file"
 
   unlock_and_cleanup() {
@@ -79,7 +89,6 @@ EOF
 
   echo "Downloading $moniker..."
 
-  temp_file="$cache_dir/download-file-$$.bin"
   rm -f "$temp_file"
   if command -v curl >/dev/null 2>&1; then
     if [ -t 1 ]; then CURL_PROGRESS="--progress-bar"; else CURL_PROGRESS="--silent --show-error"; fi
@@ -113,6 +122,12 @@ EOF
   esac
 
   rm -f "$temp_file"
+
+  # Note: a failing post-processing triggers the EXIT trap, which removes the incomplete extraction dir.
+  # This is why we run it before writing the .flag file, which marks the extraction dir as complete.
+  if [ -n "$post_process" ]; then
+    "$post_process" "$extract_dir"
+  fi
 
   echo "$file_sha" >"$extract_dir/.flag"
 

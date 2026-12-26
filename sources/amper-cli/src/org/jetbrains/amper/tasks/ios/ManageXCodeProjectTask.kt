@@ -4,17 +4,22 @@
 
 package org.jetbrains.amper.tasks.ios
 
+import com.github.ajalt.mordant.terminal.Terminal
 import com.jetbrains.cidr.xcode.XcodeProjectId
 import com.jetbrains.cidr.xcode.frameworks.ApplePlatform
 import com.jetbrains.cidr.xcode.frameworks.AppleProductType
 import com.jetbrains.cidr.xcode.frameworks.AppleSdkManager
 import com.jetbrains.cidr.xcode.frameworks.buildSystem.BuildSettingNames
 import com.jetbrains.cidr.xcode.model.PBXBuildPhase
+import com.jetbrains.cidr.xcode.model.PBXFileReference
 import com.jetbrains.cidr.xcode.model.PBXProjectFile
 import com.jetbrains.cidr.xcode.model.PBXProjectFileManipulator
 import com.jetbrains.cidr.xcode.model.PBXReference
+import com.jetbrains.cidr.xcode.model.PBXTarget
 import com.jetbrains.cidr.xcode.model.ProjectFilesChanges
 import com.jetbrains.cidr.xcode.model.addFileSystemSynchronizedRootGroup
+import com.jetbrains.cidr.xcode.model.saveProperly
+import com.jetbrains.cidr.xcode.pbxproj.ObjectReference
 import com.jetbrains.cidr.xcode.plist.Plist
 import com.jetbrains.cidr.xcode.plist.XMLPlistDriver
 import com.jetbrains.cidr.xcode.util.XcodeUserDataHolder
@@ -24,13 +29,20 @@ import io.opentelemetry.api.trace.Span
 import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
-import org.jetbrains.amper.engine.Task
+import org.jetbrains.amper.engine.ExecutionPool
+import org.jetbrains.amper.engine.ModuleTaskName
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.singleSourceRoot
+import org.jetbrains.amper.stdlib.collections.joinToString
 import org.jetbrains.amper.tasks.TaskResult
+import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
+import org.jetbrains.amper.tasks.ios.IosConventions.SCHEME_NAME
+import org.jetbrains.amper.tasks.native.swiftpm.XcodeWiredSwiftPMImportPackage
+import org.jetbrains.amper.tasks.native.swiftpm.generatedPackage
+import org.jetbrains.amper.tasks.native.swiftpm.integrateSwiftPMPackageIfNeeded
+import org.jetbrains.amper.tasks.native.swiftpm.swiftPMDependenciesArtifact
 import org.jetbrains.amper.tasks.rootFragment
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
@@ -42,8 +54,11 @@ import kotlin.io.path.createFile
 import kotlin.io.path.createParentDirectories
 import kotlin.io.path.div
 import kotlin.io.path.exists
+import kotlin.io.path.isRegularFile
+import kotlin.io.path.outputStream
 import kotlin.io.path.pathString
 import kotlin.io.path.relativeTo
+import kotlin.io.path.writeText
 
 /**
  * Manages xcodeproj.
@@ -53,22 +68,28 @@ import kotlin.io.path.relativeTo
  *   if not possible, errors are reported.
  */
 class ManageXCodeProjectTask(
-    override val taskName: TaskName,
+    override val taskName: Name,
     private val module: AmperModule,
-) : Task {
+    private val terminal: Terminal,
+) : ArtifactTaskBase<ManageXCodeProjectTask.Result>() {
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
+
     init {
         require(module.type == ProductType.IOS_APP) { "Wrong module type: ${module.type}" }
     }
 
+    private val swiftPMDependenciesArtifact by swiftPMDependenciesArtifact(module)
+    private val generatedPackage by generatedPackage<XcodeWiredSwiftPMImportPackage>(module)
+
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        initializeXcodeComponentManager()
-        val baseDir = module.source.moduleDir
-        val projectDir = baseDir / XCODE_PROJECT_DIR_NAME
+    override suspend fun run(): Result {
+        val projectDir = module.xcodeProjectPath
+        val baseDir = projectDir.parent
         val pbxProjectFilePath = projectDir / PBXProjectFile.PROJECT_FILE
 
-        return if (pbxProjectFilePath.exists()) {
-            logger.info("XCode project exists: $projectDir")
+        val target = if (pbxProjectFilePath.exists()) {
+            logger.debug("Xcode project exists: {}", projectDir)
 
             spanBuilder("xcode project management")
                 .setAmperModule(module)
@@ -81,97 +102,93 @@ class ManageXCodeProjectTask(
                 }
 
         } else {
-            logger.info("No XCode project detected in '$projectDir', generating the buildable default")
+            logger.info("No Xcode project detected in '$projectDir', generating a buildable default")
 
             spanBuilder("xcode project generation")
                 .setAmperModule(module)
                 .use {
                     generateDefaultProject(
-                        projectDir = projectDir,
                         pbxProjectFilePath = pbxProjectFilePath,
                         baseDir = baseDir,
                     )
                 }
         }
+
+        ensureRequiredSchemePresent(projectDir, target)
+
+        return Result(
+            debugSettingsResolver = XcodeBuildSettingsResolution.FromModel.Resolver(target, BuildType.Debug),
+            releaseSettingsResolver = XcodeBuildSettingsResolution.FromModel.Resolver(target, BuildType.Release),
+        )
     }
 
     private fun validateAndUpdateProject(
         projectDir: Path,
         pbxProjectFilePath: Path,
         span: Span,
-    ): Result {
+    ): PBXTarget {
         val pbxProjectFile: PBXProjectFile = PBXProjectFile(XcodeProjectHandle(), projectDir, pbxProjectFilePath)
             .apply {
                 load(ProjectFilesChanges())
                 lock()
             }
 
-        val manipulator = pbxProjectFile.manipulator
-        val [target, amperPhase] = manipulator.allTargets.mapNotNull { target ->
-            target.buildPhases.find { phase ->
-                phase.scriptText()?.let { scriptText ->
-                    AMPER_PHASE_MAGIC_OLD in scriptText ||
-                            AMPER_PHASE_MAGIC in scriptText
-                } ?: false
-            }?.let { amperPhase -> target to amperPhase }
-        }.singleOrNull() ?: run {
+        val [target, amperPhase] = findKotlinIntegratedTarget(pbxProjectFile) ?: run {
             // TODO: Provide a way for the user to "fix" the corrupted project?
             userReadableError("XCodeProject '$projectDir' must contain a single target with the Kotlin Toolchain integration")
         }
 
-        if (!isAmperPhaseValid(buildPhase = amperPhase)) {
-            logger.warn("Kotlin Toolchain Phase is invalid, updating")
+        val updatedAmperPhase = if (!isAmperPhaseValid(buildPhase = amperPhase)) {
             managedAmperPhaseAttributes().forEach { (key, value) ->
                 amperPhase[key] = value
             }
-            pbxProjectFile.save()
+            true
+        } else false
+
+        val integratedSwiftPMPackage = integrateSwiftPMPackageIfNeeded(swiftPMDependenciesArtifact, pbxProjectFile)
+
+        if (updatedAmperPhase || integratedSwiftPMPackage) {
+            logger.warn("Kotlin Toolchain Phase is invalid, updating")
+
+            pbxProjectFile.saveProperly()
             span.setAttribute(UpdatedAttribute, true)
         } else {
-            logger.info("Kotlin Toolchain Phase is valid")
+            logger.debug("Kotlin Toolchain Phase is valid")
             span.setAttribute(UpdatedAttribute, false)
         }
 
-        fun resolveRequiredSettings(buildType: BuildType): ResolvedXcodeSettings {
-            val configuration = target.buildConfigurations.find { it.name == buildType.name } ?: run {
-                // TODO: Assist user in creating this configuration back?
-                userReadableError("Missing ${buildType.name} configuration in Xcode project.")
-            }
-
-            val settingsResolver = ConfigurationSettingsResolver(
-                buildConfiguration = configuration,
-                target = target,
-            )
-
-            fun resolveRequiredString(setting: String, friendlyName: String): String {
-                return settingsResolver.getBuildSetting(setting).string
-                    ?: userReadableError("Unable to resolve $friendlyName in the Xcode project. " +
-                            "Please make sure the `$setting` configuration option " +
-                            "is properly set for configuration ${buildType.name}")
-            }
-
-            return ResolvedXcodeSettings(
-                bundleId = resolveRequiredString(BuildSettingNames.PRODUCT_BUNDLE_IDENTIFIER, "bundleId"),
-                productName = resolveRequiredString(BuildSettingNames.PRODUCT_NAME, "Product Name"),
-                hasTeamId = !settingsResolver.getBuildSetting("DEVELOPMENT_TEAM").string.isNullOrBlank(),
-                isSigningDisabled = settingsResolver.getBuildSetting("CODE_SIGNING_ALLOWED").string == "NO",
-            )
-        }
-
-        return Result(
-            targetName = target.name,
-            projectDir = projectDir,
-            debugResolvedXcodeSettings = resolveRequiredSettings(BuildType.Debug),
-            releaseResolvedXcodeSettings = resolveRequiredSettings(BuildType.Release),
-        )
+        return target
     }
 
-    private fun generateDefaultProject(
+    private fun ensureRequiredSchemePresent(
+        projectDir: Path,
+        target: PBXTarget,
+    ) {
+        val scheme = projectDir / "xcshareddata/xcschemes/$SCHEME_NAME.xcscheme"
+        if (scheme.isRegularFile()) {
+            // For now we only check that the scheme exists with the required name.
+            // TODO: Validate/adjust the scheme?
+            logger.debug("Scheme is present at {}", scheme)
+            return
+        }
+        logger.info("No shared scheme `$SCHEME_NAME` is found, generating a default one")
+
+        val contents = generateDefaultBuildableSchemeContents(
+            blueprintIdentifier = target.id.asString(),
+            buildableName = (target.getAttribute("productReference", ObjectReference::class.java)
+                ?.resolveObject() as PBXFileReference)
+                .getNotNullString("path"),
+            blueprintName = target.name,
+            referencedContainer = IosConventions.XCODE_PROJECT_DIRECTORY_NAME,
+        )
+        scheme.createParentDirectories().writeText(contents)
+    }
+
+    private suspend fun generateDefaultProject(
         pbxProjectFilePath: Path,
         baseDir: Path,
-        projectDir: Path,
-    ): Result {
-        pbxProjectFilePath.createParentDirectories()
-        pbxProjectFilePath.createFile()
+    ): PBXTarget {
+        pbxProjectFilePath.createParentDirectories().createFile()
 
         val pbxProjectFile: PBXProjectFile = PBXProjectFileManipulator.createNewProject(
             project = XcodeProjectHandle(),
@@ -190,14 +207,14 @@ class ManageXCodeProjectTask(
         val src = module.rootFragment.singleSourceRoot("iOS applications must have a single source root")
         val infoPlistFile = src / "Info.plist"
         if (!infoPlistFile.exists()) {
-            // Do not override the file if already exists
-            logger.warn("The Info.plist already exists, no need to generate the default one.")
+            logger.info("Info.plist does not exist; generating a default one.")
             XMLPlistDriver().write(createDefaultPlist(), infoPlistFile.toFile())
         }
+        copyDefaultAppIcon(src)
 
         manipulator.addFile(
             path = infoPlistFile.pathString,
-            targets = emptyArray(),
+            targets = [],
             parentGroup = checkNotNull(pbxProjectFile.projectObject.mainGroup),
             isGroup = false,
         )
@@ -213,17 +230,18 @@ class ManageXCodeProjectTask(
             this[BuildSettingNames.INFOPLIST_FILE] = infoPlistFile.relativeTo(baseDir).pathString
             this[BuildSettingNames.PRODUCT_BUNDLE_IDENTIFIER] = defaultAppBundleId
             this[BuildSettingNames.SDKROOT] = iosPlatform.type.platformName  // iphoneos
+            this["IPHONEOS_DEPLOYMENT_TARGET"] = "18.0"
             this[BuildSettingNames.PRODUCT_NAME] = defaultProductName
             this[BuildSettingNames.PRODUCT_MODULE_NAME] = PRODUCT_MODULE_NAME
-            this[BuildSettingNames.TARGETED_DEVICE_FAMILY] = listOf("1", "2")
+            this[BuildSettingNames.TARGETED_DEVICE_FAMILY] = ["1", "2"]
             this[BuildSettingNames.ASSETCATALOG_COMPILER_APPICON_NAME] = "AppIcon"
 
             // Will not work if set to YES, validate at XCodeIntegrationCommand
             // Unless we set all inputs/outputs correctly (directories are not permitted), which is impossible.
             this["ENABLE_USER_SCRIPT_SANDBOXING"] = "NO"
-            // Validate at XCodeIntegrationCommand
-            this[BuildSettingNames.FRAMEWORK_SEARCH_PATHS] =
-                "$(inherited) $(TARGET_BUILD_DIR)/${IosConventions.FRAMEWORKS_DIR_NAME}"
+            // NOTE: We deliberately do not customize `FRAMEWORK_SEARCH_PATHS` here:
+            // the Kotlin framework is symlinked into `BUILT_PRODUCTS_DIR`, which Xcode already uses
+            // as an implicit framework search path.
             // TODO: Move to the XConfig. For now generated a single time and is not managed anymore.
             this[KOTLIN_CLI_WRAPPER_PATH_CONF] = ProjectCliContext.wrapperScriptPath.relativeTo(baseDir).let {
                 if (it.parent == null) Path(".") / it else it
@@ -251,11 +269,11 @@ class ManageXCodeProjectTask(
             sourceTree = PBXReference.SOURCE_TREE_SOURCE_ROOT,
             name = "src",
             path = src.relativeTo(baseDir).pathString,
-            addToTargets = listOf(pbxTarget),
-            membershipExceptions = listOf(
+            addToTargets = [pbxTarget],
+            membershipExceptions = [
                 // Exclude Info.plist so it doesn't interfere with the build
                 infoPlistFile.relativeTo(src).pathString
-            ),
+            ],
         )
 
         manipulator.addBuildPhase(
@@ -288,18 +306,30 @@ class ManageXCodeProjectTask(
             manipulator.addConfiguration(buildType.name, settings, pbxTarget)
         }
 
-        pbxProjectFile.save()
+        integrateSwiftPMPackageIfNeeded(swiftPMDependenciesArtifact, pbxProjectFile)
 
-        val defaultSettings = ResolvedXcodeSettings(
-            bundleId = defaultAppBundleId,
-            productName = defaultProductName,
-        )
-        return Result(
-            targetName = DEFAULT_TARGET_NAME,
-            projectDir = projectDir,
-            debugResolvedXcodeSettings = defaultSettings,
-            releaseResolvedXcodeSettings = defaultSettings,
-        )
+        pbxProjectFile.saveProperly()
+
+        return pbxTarget
+    }
+
+    private fun copyDefaultAppIcon(src: Path) {
+        DefaultAppIconAssetPaths.forEach { relativePath ->
+            copyDefaultAppIconAsset(src, relativePath)
+        }
+    }
+
+    private fun copyDefaultAppIconAsset(src: Path, relativePath: String) {
+        val destination = src.resolve(relativePath)
+        if (destination.exists()) return
+
+        val resource = checkNotNull(javaClass.getResource("$DEFAULT_APP_ICON_RESOURCE_PREFIX/$relativePath")) {
+            "Missing default iOS app icon resource: $relativePath"
+        }
+        destination.createParentDirectories()
+        resource.openStream().use { input ->
+            destination.outputStream().use { output -> input.copyTo(output) }
+        }
     }
 
     private fun createDefaultPlist() = Plist().apply {
@@ -315,6 +345,17 @@ class ManageXCodeProjectTask(
 
         // Specific values
         this["UILaunchScreen"] = mapOf<String, Any>().toPlist()
+        this["UISupportedInterfaceOrientations"] = [
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+        this["UISupportedInterfaceOrientations~ipad"] = [
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationPortraitUpsideDown",
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
 
         // Needed for https://github.com/JetBrains/compose-multiplatform/issues/3634
         this["CADisableMinimumFrameDurationOnPhone"] = true
@@ -322,7 +363,7 @@ class ManageXCodeProjectTask(
 
     private fun inferDefaultAppBundleId(): String = listOfNotNull(
         module.rootFragment.settings.publishing.group?.takeIf { it.isNotBlank() },
-        module.userReadableName.takeIf { it.isNotBlank() }
+        module.userReadableName.takeIf { it.isNotBlank() },
     ).joinToString(".")
 
     private fun isAmperPhaseValid(buildPhase: PBXBuildPhase): Boolean {
@@ -354,24 +395,10 @@ class ManageXCodeProjectTask(
         )
     }
 
-    class ResolvedXcodeSettings(
-        val bundleId: String,
-        val hasTeamId: Boolean = false,
-        val isSigningDisabled: Boolean = false,
-        val productName: String,
-    )
-
     class Result(
-        val targetName: String,
-        val projectDir: Path,
-        val debugResolvedXcodeSettings: ResolvedXcodeSettings,
-        val releaseResolvedXcodeSettings: ResolvedXcodeSettings,
-    ) : TaskResult {
-        fun getResolvedXcodeSettings(buildType: BuildType) = when(buildType) {
-            BuildType.Debug -> debugResolvedXcodeSettings
-            BuildType.Release -> releaseResolvedXcodeSettings
-        }
-    }
+        val debugSettingsResolver: XcodeBuildSettingsResolution.FromModel.Resolver,
+        val releaseSettingsResolver: XcodeBuildSettingsResolution.FromModel.Resolver,
+    ) : TaskResult
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -380,13 +407,39 @@ class ManageXCodeProjectTask(
     companion object {
         private const val DEFAULT_TARGET_NAME = "app"
         private const val PRODUCT_MODULE_NAME = DEFAULT_TARGET_NAME
-        private const val XCODE_PROJECT_DIR_NAME = "module.xcodeproj"
 
         private const val KOTLIN_CLI_WRAPPER_PATH_CONF = "KOTLIN_CLI_WRAPPER_PATH"
+        private const val DEFAULT_APP_ICON_RESOURCE_PREFIX = "/templates/kotlin-multiplatform-app/app/iosApp/src"
+
+        private val DefaultAppIconAssetPaths = [
+            "Assets.xcassets/Contents.json",
+            "Assets.xcassets/AppIcon.appiconset/Contents.json",
+            "Assets.xcassets/AppIcon.appiconset/app-icon-1024.png",
+        ]
 
         private const val AMPER_PHASE_MAGIC_OLD = "!AMPER KMP INTEGRATION STEP!"
         private const val AMPER_PHASE_MAGIC = "!KOTLIN INTEGRATION STEP!"
 
         private val UpdatedAttribute = AttributeKey.booleanKey("updated")
+
+        /**
+         * Finds the single target in the [projectFile] that contains the Kotlin Toolchain integration build phase.
+         * Returns the target along with that phase, or `null` if there is no such target or there are several.
+         */
+        internal fun findKotlinIntegratedTarget(projectFile: PBXProjectFile): Pair<PBXTarget, PBXBuildPhase>? =
+            projectFile.manipulator.allTargets.mapNotNull { target ->
+                target.buildPhases.find { phase ->
+                    phase.scriptText()?.let { scriptText ->
+                        AMPER_PHASE_MAGIC_OLD in scriptText ||
+                                AMPER_PHASE_MAGIC in scriptText
+                    } ?: false
+                }?.let { amperPhase -> target to amperPhase }
+            }.singleOrNull()
     }
+
+    class Name(module: AmperModule) : ModuleTaskName<Result>(
+        module = module,
+        internalName = "manageXCodeProject",
+        operationMoniker = "working with the Xcode project",
+    )
 }

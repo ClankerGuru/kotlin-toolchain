@@ -5,7 +5,6 @@
 package org.jetbrains.amper.dependency.resolution
 
 import org.intellij.lang.annotations.Language
-import org.jetbrains.amper.dependency.resolution.MavenRepository.Companion.MavenCentral
 import org.jetbrains.amper.dependency.resolution.diagnostics.BomDeclaredAsRegularDependency
 import org.jetbrains.amper.dependency.resolution.diagnostics.DependencyResolutionDiagnostics
 import org.jetbrains.amper.dependency.resolution.diagnostics.PlatformsAreNotSupported
@@ -13,7 +12,9 @@ import org.jetbrains.amper.dependency.resolution.diagnostics.PomResolvedWithMeta
 import org.jetbrains.amper.dependency.resolution.diagnostics.RegularDependencyDeclaredAsBom
 import org.jetbrains.amper.dependency.resolution.diagnostics.Severity
 import org.jetbrains.amper.dependency.resolution.diagnostics.UnableToDownloadChecksums
+import org.jetbrains.amper.dependency.resolution.diagnostics.UnableToDownloadFile
 import org.jetbrains.amper.test.dr.toMavenNode
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.TestInfo
 import java.nio.file.Path
 import kotlin.io.path.div
@@ -25,6 +26,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
+@Tag("gold-file")
 class BuildGraphTest : BaseDRTest() {
     override val testDataPath: Path = super.testDataPath / "buildGraph"
 
@@ -66,7 +68,6 @@ class BuildGraphTest : BaseDRTest() {
 
     /**
      * This test checks that project built-in properties are resolvable through alias pom.
-     *
      *
      * In particular, pom.xml of library 'org.apache.maven.wagon:wagon-http-lightweight:1.0-beta-2'
      * declares the following dependency:
@@ -195,6 +196,25 @@ class BuildGraphTest : BaseDRTest() {
     }
 
     /**
+     * This test checks that dependency specified by an open-ended range could be substituted
+     * by directly declared dependency.
+     */
+    @Test
+    fun `com_unity3d_ads unity-ads 4_18_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            repositories = [REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_MAVEN_GOOGLE],
+            dependency = listOf(
+                "com.unity3d.ads:unity-ads:4.18.0",
+                "com.unity3d.ads-mediation:adquality-sdk:9.9.0"
+            )
+        )
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+
+
+    /**
      * This test checks that a classifier is taken into account and the appropriate artifact is resolved
      */
     @Test
@@ -202,6 +222,33 @@ class BuildGraphTest : BaseDRTest() {
         val root = doTestByFile(
             testInfo,
             dependency = listOf("io.netty:netty-transport-native-epoll:4.2.13.Final:linux-x86_64")
+        )
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that no artifact is resolved in case the packaging type of the library
+     * declared in its pom.xml is pom, and there is no jar artifact is published.
+     */
+    @Test
+    fun `io_grpc protoc-gen-grpc-java 1_80_0 packaging type is pom default jar artifact is absent`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = listOf("io.grpc:protoc-gen-grpc-java:1.80.0")
+        )
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that the exe artifact is successfully resolved and downloaded
+     * if dependency specifies exe as a packaging type explicitly and
+     * the packaging type declared in a pom.xml file of the library is equal to 'pom'.
+     */
+    @Test
+    fun `io_grpc protoc-gen-grpc-java 1_80_0 with classifier and packaging type exe`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = listOf("io.grpc:protoc-gen-grpc-java:1.80.0:linux-x86_32@exe")
         )
         downloadAndAssertFiles(testInfo, root)
     }
@@ -270,6 +317,75 @@ class BuildGraphTest : BaseDRTest() {
             ),
             root, true, verifyMessages = true
         )
+    }
+
+    /**
+     * This test checks that a platform-specific module of a KMP library declared directly
+     * raises the root module of the library to its own version.
+     *
+     * The platform-specific module refers to the root module in the `component` section of its Gradle metadata.
+     * Without the alignment, the root module would stay at the older version
+     * (being a separate `group:module` key, it isn't aligned with its platform-specific module by itself).
+     */
+    @Test
+    fun `platform module raises its root module`() = runDrTest {
+        context().let { context ->
+            val root = listOf(
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.6.4",
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3",
+            ).toRootNode(context)
+            doTest(
+                root,
+                expected = """
+                    root
+                    ├─── org.jetbrains.kotlinx:kotlinx-coroutines-core:1.6.4 -> 1.7.3
+                    │    ╰─── org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3
+                    │         ╰─── org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3 (c)
+                    ╰─── org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3 (*)
+                """.trimIndent(),
+                transitive = false
+            )
+        }
+    }
+
+    /**
+     * This test checks that a platform-specific module of a KMP library declared directly
+     * constrains the root module of the library with its resolved version
+     * after the platform-specific module version is raised by conflict resolution.
+     *
+     * The constraint of the original version of the platform-specific module should be removed from the graph
+     * together with the original version.
+     */
+    @Test
+    fun `raised platform module constrains its root module with resolved version`() = runDrTest {
+        context().let { context ->
+            val root = listOf(
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.6.4",
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3",
+            ).toRootNode(context)
+            doTest(
+                root,
+                expected = """
+                    root
+                    ├─── org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.6.4 -> 1.7.3
+                    ╰─── org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3
+                         ╰─── org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3
+                """.trimIndent(),
+                transitive = false
+            )
+
+            val rootModuleConstraintVersions = root
+                .distinctBfsSequence()
+                .filterIsInstance<MavenDependencyConstraintNode>()
+                .filter { it.module == "kotlinx-coroutines-core" }
+                .map { it.version.resolve() }
+                .toSet()
+
+            assertEquals(
+                setOf("1.7.3"), rootModuleConstraintVersions,
+                "The root module should be constrained with the resolved version of the platform-specific module only"
+            )
+        }
     }
 
     /**
@@ -384,7 +500,44 @@ class BuildGraphTest : BaseDRTest() {
     @Test
     fun `org_summerboot jexpress 2_6_0`(testInfo: TestInfo) = runDrTest {
         val root = doTestByFile(testInfo)
-        assertFiles(testInfo, root)
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that an appropriate diagnostic is reported if dependency is not resolved
+     * due to incorrectly published hashes.
+     */
+    @Test
+    fun `me_tatarka_inject kotlin-inject-runtime-kmp 0_9_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            platform = setOf(ResolutionPlatform.IOS_ARM64),
+        )
+        downloadAndAssertFiles(testInfo, root, verifyMessages = false)
+
+        val message = assertTheOnlyNonInfoMessage<UnableToDownloadFile>(root.children.single(), Severity.ERROR)
+        message.childMessages.filter { it.severity == Severity.ERROR }
+            .forEach {
+                assertEquals(DependencyResolutionDiagnostics.HashesMismatch.id, it.id,
+                    "It is expected that file failed to donload due to incorrect hashes declared in published Gradle metadata ")
+            }
+    }
+
+    /**
+     * This test checks that artifact published with Gradle module metadata
+     * and at the same time with non-empty classifier and non-standard extension
+     * is successfully resolved by dependency resolution via coordinates specifying those parameters as
+     * classifier and packaging type.
+     */
+    @Test
+    fun `com_mohamedrejeb_calf calf-cupertino-icons-iosarm64 0_13_0 kotlin_resources artifact`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = ["com.mohamedrejeb.calf:calf-cupertino-icons-iosarm64:0.13.0:kotlin_resources@kotlin_resources.zip"],
+            platform = setOf(ResolutionPlatform.IOS_ARM64),
+            transitive = false,
+        )
+        downloadAndAssertFiles(testInfo, root, verifyMessages = true)
     }
 
     /**
@@ -393,12 +546,12 @@ class BuildGraphTest : BaseDRTest() {
      *
      * Particularly, pom.xml of 'myfaces:myfaces-parent:1.1.0' declares dependency
      * on 'commons-fileupload:commons-fileupload:1.0' with a leading space in artifactId:
-     *   <artifactId> commons-fileupload</artifactId>
+     *   <artifactId>commons-fileupload</artifactId>
      */
     @Test
     fun `myfaces myfaces-parent 1_1_0`(testInfo: TestInfo) = runDrTest {
         val root = doTestByFile(testInfo)
-        assertFiles(testInfo, root)
+        downloadAndAssertFiles(testInfo, root)
     }
 
     /**
@@ -408,7 +561,7 @@ class BuildGraphTest : BaseDRTest() {
      * The following declaration is invalid because `Xlint:` got recognized as a namespace prefix by vanilla XML parser,
      * which is unexpected by library authors.
      * Maven parser relaxes restriction here on the consumer side and allows such tag names.
-     * So does Amper. Although it is not a generic behavior, but a case-by-case support (rare/unique examples).
+     * So does Amper. Although it is not a generic behavior, rather a case-by-case support (rare/unique examples).
      * See [org.jetbrains.amper.dependency.resolution.maven.sanitizePom] for more details.
      *
      * ```
@@ -499,7 +652,7 @@ class BuildGraphTest : BaseDRTest() {
      * Dependency declaration leaves the version unspecified,
      * this way it should be resolved from the dependencyManagement section of one of the parent projects.
      *
-     * groupId is parametrized, it should be substituted early enough
+     * groupId is parametrized; it should be substituted early enough
      * to be able to match the dependency declared in the dependencyManagement section of parent BOM.
      *
      * The test checks that such a parametrized and unversioned dependency is correctly resolved
@@ -618,7 +771,7 @@ class BuildGraphTest : BaseDRTest() {
             scope = ResolutionScope.RUNTIME,
             verifyMessages = true
         )
-        downloadAndAssertFiles(testInfo, root, withSources = true, checkAutoAddedDocumentation = false)
+        downloadAndAssertFiles(testInfo, root, withSources = true)
     }
 
     /**
@@ -925,12 +1078,10 @@ class BuildGraphTest : BaseDRTest() {
         )
         downloadAndAssertFiles(
             listOf(
-                "listenablefuture-9999.0-empty-to-avoid-conflict-with-guava-sources.jar",
                 "listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar",
             ),
             root,
             withSources = true,
-            checkAutoAddedDocumentation = false
         )
     }
 
@@ -992,6 +1143,22 @@ class BuildGraphTest : BaseDRTest() {
      */
     @Test
     fun `dev_gitlive firebase-analytics 2_1_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            platform = setOf(
+                ResolutionPlatform.ANDROID,
+            ),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_MAVEN_GOOGLE),
+        )
+        downloadAndAssertFiles(testInfo, root = root)
+    }
+
+    /**
+     * Test that pure Maven dependencies declared with type "aar" are resolved correctly and represented
+     * in the printer dependency graph with '@aar' suffix.
+     */
+    @Test
+    fun `dev_gitlive firebase-app-android 2_1_0`(testInfo: TestInfo) = runDrTest {
         val root = doTestByFile(
             testInfo,
             platform = setOf(
@@ -1245,9 +1412,9 @@ class BuildGraphTest : BaseDRTest() {
         root.distinctBfsSequence()
             .filterIsInstance<MavenDependencyNode>()
             .flatMap { it.dependency.files() }
-            .mapNotNull { it.path }
+            .mapNotNull { it.resolvedPath }
             .forEach {
-                assertEquals(it.extension, "jar", "Only jar files are expected, got ${it.name}")
+                assertEquals("jar", it.extension, "Only jar files are expected, got ${it.name}")
             }
     }
 
@@ -1284,6 +1451,41 @@ class BuildGraphTest : BaseDRTest() {
             platform = setOf(ResolutionPlatform.ANDROID),
             repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_MAVEN_GOOGLE),
         )
+    }
+
+    /**
+     * This test checks that in spite of different packaging types presented on two nodes (in [MavenDependency]),
+     * the effective packaging type used for resolution is the same and nodes in the printed graph are not
+     * repeated but reused.
+     *
+     * In this test the library "androidx.core:core" is referenced from several places in the graph.
+     * First, it is referenced from the pure Maven dependency "androidx.core:core-ktx:1.2.0"
+     * resolved via pom.xml.
+     * Dependency on "androidx.core:core:1.2.0" is declared with the explicit type "aar".
+     * This way [MavenDependencyNode] (and more precisely, underlying [MavenDependency])
+     * carries coordinates containing [MavenCoordinates.packagingType] equal to "aar".
+     * Resolver actually uses this packaging type
+     * because "androidx.core:core:1.2.0" is published without Gradle metadata.
+     *
+     * The second reference on "androidx.core:core:1.8.0" is from "androidx.activity:activity:1.7.2".
+     * "androidx.core:core:1.8.0" is published with Gradle metadata, and thus resolution is done without parsing
+     * pom.xml, maven packaging type is not involved.
+     *
+     * Conflict resolution aligns versions of [MavenDependencyNode] nodes corresponding to
+     * versions "1.2.0" and "1.8.0", dependency packaging type "aar" declared in [MavenCoordinates.packagingType]
+     * of version "1.2.0" stays the same.
+     * But, as soon as the version becomes 1.8.0, it is used no longer and both [MavenDependency]s are resolved the same way.
+     */
+    @Test
+    fun `androidx_core core ANDROID`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = ["androidx.core:core-ktx:1.2.0", "androidx.activity:activity:1.7.2"],
+            platform = setOf(ResolutionPlatform.ANDROID),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_MAVEN_GOOGLE),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
     }
 
     @Test
@@ -1350,7 +1552,7 @@ class BuildGraphTest : BaseDRTest() {
      *
      * The issue was caused by the fact that pom.xml of published asm-bom lacks packagingType, and
      * thus is treated as jar by default.
-     * This is a publiation mistake (sine BOM should be published with pachagingType=pom).
+     * This is a publication mistake (sine BOM should be published with packagingType=pom).
      * However, DR should not add a jar to the node corresponding to a BOM anyway
      * even if such a jar is presented in the remote repository (which would have been a publication mistake as well).
      */
@@ -1358,14 +1560,6 @@ class BuildGraphTest : BaseDRTest() {
     fun `check gradle metadata dependency on maven bom published without packaging type`(testInfo: TestInfo) = runSlowDrTest {
         val root = doTestByFile(
             testInfo,
-            repositories = listOf(
-                MavenCentral,
-                MavenRepository("https://www.jetbrains.com/intellij-repository/releases"),
-                MavenRepository("https://cache-redirector.jetbrains.com/intellij-dependencies"),
-                MavenRepository("https://download.jetbrains.com/teamcity-repository"),
-                MavenRepository("https://packages.jetbrains.team/maven/p/dpgpv/maven"),
-                MavenRepository("https://packages.jetbrains.team/maven/p/grazi/grazie-platform-public"),
-            ),
             scope = ResolutionScope.RUNTIME,
             dependency = listOf(
                 "com.github.ben-manes.caffeine:caffeine:3.1.2",
@@ -1476,6 +1670,57 @@ class BuildGraphTest : BaseDRTest() {
         )
     }
 
+    /**
+     * This test checks that hibernate-core (published under the `org.hibernate.orm` group) is resolved with its
+     * main jar, despite its `apiElements`/`runtimeElements` variants declaring an additional legacy
+     * `org.hibernate:hibernate-core` capability (from before the group rename).
+     *
+     * Amper generally denies libraries whose variants declare capabilities other than the library's own one
+     * (to avoid potential runtime conflicts), but same-library renames like this one must be an exception.
+     * Otherwise, only the capability-less `sources`/`javadoc` variants match, and the main jar is silently
+     * dropped from the classpath, which breaks Hibernate/JPA auto-configuration downstream.
+     */
+    @Test
+    fun `org_hibernate_orm hibernate-core 7_4_1_Final`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(testInfo, platform = setOf(ResolutionPlatform.JVM))
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that the Hibernate library is correctly resolved even after declared capabilities of the new library
+     * are ignored by dependency resolution [isHibernateException()],
+     * and there is an old library in the graph conflicting with a new Hibernate library.
+     *
+     * Some details:
+     * Hibernate ORM was published under the group `org.hibernate` until version 6,
+     * and under `org.hibernate.orm` since then.
+     * To keep capability-based conflict detection working against the old coordinates, its variants
+     * declare the legacy `org.hibernate:<module>` capability in addition to the current `org.hibernate.orm:<module>`
+     * one.
+     *
+     * Gradle fails to resolve the project if both Hibernate dependencies are declared.
+     * It fails with a cryptic error forcing the user to choose what dependency to use.
+     *
+     * Indeed, allowing both dependencies to be presented on the classpath could, in general,
+     * lead to runtime error, because both libraries might contain the same classes but of different versions -
+     * since the packaging layout itself has not changed; only the group in Maven coordinates was updated.
+     *
+     * But in the case of Hibernate, migration was done smoothly and transparently.
+     * The new version effectively removes that old version from the dependency graph.
+     * See the resolved graph from the golden file.
+     */
+    @Test
+    fun `org_hibernate_orm hibernate-core 7_4_1_Final Conflict`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = [
+                "org.hibernate.orm:hibernate-core:7.4.1.Final",
+                "org.hibernate:hibernate-core:5.6.15.Final",
+            ]
+        )
+        downloadAndAssertFiles(testInfo, root)
+    }
+
     @Test
     fun `org_jetbrains_packagesearch packagesearch-plugin 1_0_0-SNAPSHOT`(testInfo: TestInfo) = runDrTest {
         val root = doTest(
@@ -1509,20 +1754,20 @@ class BuildGraphTest : BaseDRTest() {
     /**
      * This test checks that a library published with the version '*-SNAPSHOT' but without maven-metadata.xml is
      * downloaded as a usual library (fallback to release flow).
-     *
-     * SNAPSHOT libraries are published to https://www.jetbrains.com/intellij-repository/snapshots
      */
     @Test
-    fun `com_jetbrains_intellij_platform core-impl 262_8377_35-EAP-SNAPSHOT`(testInfo: TestInfo) = runDrTest {
-        doTestByFile(
-            testInfo,
-            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_INTELLIJ_DEPS, REDIRECTOR_INTELLIJ_SNAPSHOTS)
-        )
+    fun `com_jetbrains_intellij_platform core-impl 263_6259_32-EAP-SNAPSHOT`(testInfo: TestInfo) = runDrTest {
+        withRepository(serveRepositoryCopy(INTELLIJ_SNAPSHOTS_LOCAL_COPY)) { intellijSnapshots ->
+            doTestByFile(
+                testInfo,
+                repositories = [REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_INTELLIJ_DEPS, intellijSnapshots],
+            )
+        }
     }
 
     /**
      * This test checks that the built-in property 'project.prerequisites.maven'
-     * is resolved and used in properties substitution.
+     * is resolved and used in property substitution.
      *
      * <prerequisites>
      *   <maven>3.0</maven>
@@ -1628,8 +1873,8 @@ class BuildGraphTest : BaseDRTest() {
      * This test checks that a transitive BOM dependency (declared as a dependency of directly specified BOM) is
      * taken into account while resolving the graph.
      *
-     * In particular, it is met in the following typical configuration of android project with open telemetry.
-     * dependencies:
+     * In particular, it is met in the following typical configuration of an android project with open telemetry.
+     * Dependencies:
      *   - bom: io.opentelemetry.android:opentelemetry-android-bom:1.4.0-alpha
      *   - io.opentelemetry.android:android-agent:1.4.0
      *
@@ -1637,12 +1882,12 @@ class BuildGraphTest : BaseDRTest() {
      * but leaves its version unspecified.
      *
      * The version of 'io.opentelemetry:opentelemetry-sdk' is provided by BOM 'io.opentelemetry:opentelemetry-bom:1.62.0'.
-     * But the BOM itself is not directly added as a project dependency usually,
+     * But usually, the BOM itself is not directly added as a project dependency.
      * Instead, android-specific aggregating BOM 'io.opentelemetry.android:opentelemetry-android-bom:1.4.0-alpha' is
      * added to the project. And it in turn depends on the BOM 'io.opentelemetry:opentelemetry-bom:1.62.0'.
      *
      * This way, the BOM ('io.opentelemetry:opentelemetry-bom:1.62.0') resolved as a transitive dependency of directly declared BOM
-     * is used for resolving version of the transitive dependency on 'io.opentelemetry:opentelemetry-sdk'.
+     * is used for a resolving version of the transitive dependency on 'io.opentelemetry:opentelemetry-sdk'.
      */
     @Test
     fun `resolving unspecified versions of android dependencies from BOM`(testInfo: TestInfo) = runDrTest {
@@ -1721,7 +1966,7 @@ class BuildGraphTest : BaseDRTest() {
             """.trimIndent()
         )
 
-        assertFiles(emptyList(), root)
+        downloadAndAssertFiles(emptyList(), root)
 
         val constraintsNumber = root
             .distinctBfsSequence()
@@ -1773,7 +2018,10 @@ class BuildGraphTest : BaseDRTest() {
         doTest(
             testInfo,
             scope = ResolutionScope.RUNTIME,
-            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, MavenRepository("https://packages.jetbrains.team/maven/p/amper/amper")),
+            repositories = listOf(
+                REDIRECTOR_MAVEN_CENTRAL,
+                MavenRepository("https://cache-redirector.jetbrains.com/packages.jetbrains.team/maven/p/amper/amper")
+            ),
             expected = """
                 root
                 ╰─── org.jetbrains.amper:amper-dr-test-bom-usages:1.0
@@ -2548,7 +2796,7 @@ class BuildGraphTest : BaseDRTest() {
             dependency = listOf("org.jetbrains.compose.desktop:desktop-jvm-windows-x64:1.5.10"),
             scope = ResolutionScope.RUNTIME,
         )
-        assertFiles(testInfo, root, true)
+        downloadAndAssertFiles(testInfo, root, withSources = true)
     }
 
     @Test
@@ -2607,6 +2855,7 @@ class BuildGraphTest : BaseDRTest() {
                         androidx.core:core:1.0.0 -> 1.9.0
                         androidx.core:core:1.2.0 -> 1.9.0
                         androidx.core:core:1.1.0 -> 1.9.0
+                        androidx.core:core:1.2.0 -> 1.9.0
                         androidx.core:core-ktx:1.2.0
                         androidx.cursoradapter:cursoradapter:1.0.0
                         androidx.customview:customview:1.0.0
@@ -2628,6 +2877,7 @@ class BuildGraphTest : BaseDRTest() {
                         androidx.loader:loader:1.0.0
                         androidx.savedstate:savedstate:1.2.0
                         androidx.savedstate:savedstate:1.1.0 -> 1.2.0
+                        androidx.vectordrawable:vectordrawable:1.1.0
                         androidx.vectordrawable:vectordrawable:1.1.0
                         androidx.vectordrawable:vectordrawable-animated:1.1.0
                         androidx.versionedparcelable:versionedparcelable:1.1.1
@@ -2668,7 +2918,7 @@ class BuildGraphTest : BaseDRTest() {
             verifyMessages = false,
         )
         val message = assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, Severity.ERROR)
-        assertEquals(setOf(ResolutionPlatform.WATCHOS_ARM64), message.unsupportedPlatforms)
+        assertEquals(setOf(ResolutionPlatform.WATCHOS_ARM64), message.requestedUnsupportedPlatforms)
         assertEquals(
             setOf(
                 ResolutionPlatform.JVM,
@@ -2731,7 +2981,7 @@ class BuildGraphTest : BaseDRTest() {
                 ResolutionPlatform.ANDROID_ARM64,
                 ResolutionPlatform.WATCHOS_ARM64,
             ),
-            message.unsupportedPlatforms
+            message.requestedUnsupportedPlatforms
         )
         assertEquals(
             setOf(
@@ -2769,8 +3019,86 @@ class BuildGraphTest : BaseDRTest() {
             verifyMessages = false,
         )
         val message = assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, Severity.ERROR)
-        assertEquals(setOf(ResolutionPlatform.IOS_ARM64), message.unsupportedPlatforms)
+        assertEquals(setOf(ResolutionPlatform.IOS_ARM64), message.requestedUnsupportedPlatforms)
         assertEquals(setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID), message.supportedPlatforms)
+    }
+
+    /**
+     * This test check that a KMP-resources artifact is NOT resolved in multiplatform context
+     */
+    @Test
+    fun `com_mohamedrejeb_calf calf-cupertino-icons 0_13_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            scope = ResolutionScope.COMPILE,
+            platform = setOf(
+                ResolutionPlatform.IOS_ARM64,
+                ResolutionPlatform.ANDROID,
+                ResolutionPlatform.WASM_JS,
+                ResolutionPlatform.JS,
+                ResolutionPlatform.JVM,
+            ),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test check that a KMP-resources artifact is correctly resolved in a leaf-platform context
+     */
+    @Test
+    fun `com_mohamedrejeb_calf calf-cupertino-icons 0_13_0 iosArm64`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = ["com.mohamedrejeb.calf:calf-cupertino-icons:0.13.0"],
+            scope = ResolutionScope.COMPILE,
+            platform = setOf(
+                ResolutionPlatform.IOS_ARM64,
+            ),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+        )
+
+        downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that prepending/trailing spaces met in the dependencyManagement section of pom.xml
+     * in values of elements groupId/artiafact are ignored (trimmed).
+     *
+     * In particular,
+     *  "com.google.api:gax:2.87.0.pom" declares dependency on "com.google.protobuf" in dependencyManagement
+     *  section with groupId containing leading space:  " com.google.protobuf"
+     *  <dependency>
+     *    <groupId> com.google.protobuf</groupId>
+     *    <artifactId>protobuf-java-util</artifactId>
+     *  </dependency>
+     */
+    @Test
+    fun `com_google_api gax 2_87_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(testInfo)
+        downloadAndAssertFiles(testInfo, root, verifyMessages = true)
+    }
+
+    /**
+     * This test checks that the packaging type 'multi-release-jar' of dependency is successfully resolved to the downloaded JAR file
+     */
+    @Test
+    fun `one_util streamex 0_7_2`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            expected = """
+                root
+                ╰─── one.util:streamex:0.7.2
+            """.trimIndent()
+        )
+        assertFiles(
+            [
+                "streamex-0.7.2-sources.jar",
+                "streamex-0.7.2.jar"
+            ],
+            root, true
+        )
     }
 
     /**
@@ -2800,6 +3128,289 @@ class BuildGraphTest : BaseDRTest() {
         )
 
         downloadAndAssertFiles(testInfo, root)
+    }
+
+    /**
+     * This test checks that appropriate diagnostic [PlatformsAreNotSupported] is reported for KMP library
+     * that doesn't support one of the platforms the resolution is done for
+     *
+     * In particular, `androidx.sqlite:sqlite-bundled:2.8.0-alpha01` doesn't support wasmJs.
+     * Diagnostic is reported when it is resolved in jvm+wasmJs resolution context.
+     */
+    @Test
+    fun `androidx_sqlite sqlite-bundled 2_8_0-alpha01 wasmJs multiplatform`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            dependency = "androidx.sqlite:sqlite-bundled:2.8.0-alpha01",
+            scope = ResolutionScope.COMPILE,
+            platform = setOf(ResolutionPlatform.JVM, ResolutionPlatform.WASM_JS),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+            verifyMessages = false
+        )
+
+        assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, severity = Severity.ERROR, transitively = true)
+    }
+
+    /**
+     * This test checks that appropriate diagnostic [PlatformsAreNotSupported] is reported for KMP library
+     * that doesn't support one the platforms the resolution is done for.
+     * Resolution in single context follows another execution path than resolution in multiplatform context,
+     * so this test doesn't duplicate the previous one, but compliments it.
+     *
+     * In particular, `androidx.sqlite:sqlite-bundled:2.8.0-alpha01` doesn't support wasmJs.
+     * Diagnostic is reported when it is resolved in wasmJs resolution context.
+     */
+    @Test
+    fun `androidx_sqlite sqlite-bundled 2_8_0-alpha01 wasmJs single platform`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            dependency = "androidx.sqlite:sqlite-bundled:2.8.0-alpha01",
+            scope = ResolutionScope.COMPILE,
+            platform = setOf(ResolutionPlatform.WASM_JS),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+            verifyMessages = false
+        )
+
+        assertTheOnlyNonInfoMessage<PlatformsAreNotSupported>(root, severity = Severity.ERROR, transitively = true)
+    }
+
+    /**
+     * The JVM variants of `org.apache.groovy:groovy:5.0.2` declare the legacy `org.codehaus.groovy:groovy` capability
+     * in addition to their own one, and such variants are rejected.
+     * The reported diagnostic should name unsupported capabilities as the reason
+     * instead of claiming that there is no variant for the platform.
+     */
+    @Test
+    fun `org_apache_groovy groovy 5_0_2`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            platform = setOf(ResolutionPlatform.JVM),
+            verifyMessages = false,
+        )
+
+        assertTheOnlyNonInfoMessage(root, DependencyResolutionDiagnostics.UnsupportedCapabilities, transitively = true)
+        assertEquals(
+            "The library org.apache.groovy:groovy:5.0.2 cannot be used for jvm: " +
+                    "its matching variants declare capabilities, which is not supported yet (KTC-5532)",
+            root.children.single().messages.single { it.severity == Severity.ERROR }.message,
+        )
+    }
+
+    /**
+     * The library publishes both debug and release Android variants (distinguished by AGP `BuildTypeAttr`),
+     * the release one is expected to be selected.
+     */
+    @Test
+    fun `com_louiscad_splitties splitties-appctx 3_0_0`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            platform = setOf(ResolutionPlatform.ANDROID),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+        )
+        assertFiles(testInfo, root)
+    }
+
+    @Test
+    fun `com_louiscad_splitties splitties-appctx 3_0_0 runtime`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            dependency = ["com.louiscad.splitties:splitties-appctx:3.0.0"],
+            scope = ResolutionScope.RUNTIME,
+            platform = setOf(ResolutionPlatform.ANDROID),
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+        )
+        assertFiles(testInfo, root)
+    }
+
+    @Test
+    fun `io_kotest kotest-framework-engine 5_9_1`(testInfo: TestInfo) = runDrTest {
+        val root = doTestByFile(
+            testInfo,
+            platform = setOf(
+                ResolutionPlatform.MACOS_ARM64,
+                ResolutionPlatform.MACOS_X64,
+            ),
+        )
+        downloadAndAssertFiles(
+            testInfo,
+            root = root
+        )
+    }
+
+    /**
+     * A platform-specific module of a KMP library (referenced from the library via `available-at`)
+     * is the same library, it is transitive only if the library itself is.
+     */
+    @Test
+    fun `platform-specific module of a KMP library is as transitive as the library`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            dependency = "io.kotest:kotest-framework-engine:5.9.1",
+            platform = setOf(ResolutionPlatform.MACOS_ARM64),
+            verifyMessages = false,
+        )
+
+        val isTransitiveByModule = root.distinctBfsSequence()
+            .filterIsInstance<MavenDependencyNode>()
+            .groupBy({ it.module }, { it.isTransitive })
+            .mapValues { it.value.toSet() }
+
+        val expected = mapOf(
+            "kotest-framework-engine" to setOf(false),
+            "kotest-framework-engine-macosarm64" to setOf(false),
+            "kotest-assertions-shared" to setOf(true),
+            "kotest-assertions-shared-macosarm64" to setOf(true),
+            "kotlin-reflect" to setOf(true),
+        )
+        assertEquals(expected, isTransitiveByModule.filterKeys { it in expected.keys })
+    }
+
+    /**
+     * This test checks that in jvm+android resolution context:
+     * - a KMP library is resolved to its JVM module,
+     * - and this module is recognized as a part of the KMP library (not as a separate transitive dependency).
+     *
+     * In particular, `com.squareup.okio:okio:3.9.1` is resolved to `com.squareup.okio:okio-jvm:3.9.1`.
+     */
+    @Test
+    fun `platform-specific module of a KMP library in jvm+android resolution`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            dependency = "com.squareup.okio:okio:3.9.1",
+            platform = setOf(ResolutionPlatform.JVM, ResolutionPlatform.ANDROID),
+            verifyMessages = false,
+        )
+
+        val okioJvm = root.distinctBfsSequence()
+            .filterIsInstance<MavenDependencyNode>()
+            .single { it.module == "okio-jvm" }
+        assertEquals("com.squareup.okio:okio:3.9.1", okioJvm.getParentKmpLibraryCoordinates()?.toString())
+        assertTrue(!okioJvm.isTransitive, "$okioJvm is the platform-specific module of a direct dependency")
+    }
+
+    /**
+     * A JVM-only library declared by a KMP library for native platforms is not used there,
+     * the problem of the library is not a problem of the transitive dependency node.
+     */
+    @Test
+    fun `JVM-only transitive dependency of a KMP library has no messages`(testInfo: TestInfo) = runDrTest {
+        val root = doTest(
+            testInfo,
+            dependency = "io.kotest:kotest-framework-engine:5.9.1",
+            platform = setOf(ResolutionPlatform.MACOS_ARM64),
+            verifyMessages = false,
+        )
+
+        val kotlinReflectNodes = root.distinctBfsSequence()
+            .filterIsInstance<MavenDependencyNode>()
+            .filter { it.module == "kotlin-reflect" }
+            .toList()
+        assertTrue(kotlinReflectNodes.isNotEmpty(), "kotlin-reflect is expected in the graph")
+        kotlinReflectNodes.forEach { node ->
+            assertEquals(
+                [PlatformsAreNotSupported.ID],
+                node.dependency.messages.map { it.id },
+                "The library itself is expected to be unsupported on macosArm64",
+            )
+            assertEquals([], node.messages.map { it.id }, "Transitive $node is expected to have no messages")
+        }
+    }
+
+    /**
+     * This test checks that a library published with `pom.xml` only
+     * keeps its JAR when resolved for non-JVM platforms (for a single platform and for a shared fragment):
+     * compilations skip the JAR, but other tasks might use it,
+     * e.g., `org.jetbrains.skiko:skiko-js-wasm-runtime` packs the Wasm runtime of Skiko into a JAR.
+     *
+     * In particular, `org.jetbrains.kotlin:kotlin-reflect:1.9.23` is reached from `io.kotest:kotest-framework-engine:5.9.1`.
+     */
+    @Test
+    fun `library published with pom xml only keeps its JAR for non-JVM platforms`(testInfo: TestInfo) = runDrTest {
+        listOf(
+            setOf(ResolutionPlatform.MACOS_ARM64),
+            setOf(ResolutionPlatform.MACOS_ARM64, ResolutionPlatform.MACOS_X64),
+        ).forEach { platforms ->
+            val root = doTest(
+                testInfo,
+                dependency = "io.kotest:kotest-framework-engine:5.9.1",
+                platform = platforms,
+                verifyMessages = false,
+            )
+            root.distinctBfsSequence()
+                .filterIsInstance<MavenDependencyNode>()
+                .filter { it.module == "kotlin-reflect" }
+                .forEach { node ->
+                    assertEquals(["jar"], node.dependency.files().map { it.extension }, "$node resolved for $platforms")
+                }
+        }
+    }
+
+    /**
+     * `org.jetbrains.compose.ui:ui-util:1.12.1` declares `org.jetbrains.compose.ui:ui-uikit` in its 'iosMain' source set,
+     * and its android variants declare no source sets at all, so 'iosMain' is visible for android+iosArm64 (as in KGP).
+     * `ui-uikit` doesn't support android, but it is not used by android compilation either,
+     * so the problem of the library is not a problem of the transitive dependency in the multiplatform resolution.
+     */
+    @Test
+    fun `KMP transitive dependency missing a platform has no messages in multiplatform resolution`(testInfo: TestInfo) =
+        runDrTest {
+            val root = doTest(
+                testInfo,
+                dependency = "org.jetbrains.compose.ui:ui-util:1.12.1",
+                platform = setOf(ResolutionPlatform.ANDROID, ResolutionPlatform.IOS_ARM64),
+                repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+                verifyMessages = false,
+            )
+
+            val uiKitNode = root.distinctBfsSequence()
+                .filterIsInstance<MavenDependencyNode>()
+                .single { it.module == "ui-uikit" }
+            assertEquals(
+                [PlatformsAreNotSupported.ID],
+                uiKitNode.dependency.messages.map { it.id },
+                "The library itself is expected to be unsupported on android",
+            )
+            assertEquals([], uiKitNode.messages.map { it.id }, "Transitive $uiKitNode is expected to have no messages")
+        }
+
+    /**
+     * This test checks that a transitive KMP library contributes neither files nor dependencies
+     * to the multiplatform resolution if it doesn't support one of the platforms (as in KGP).
+     *
+     * In particular, `org.jetbrains.compose.ui:ui-uikit:1.12.1` doesn't support android.
+     * It is reached from `org.jetbrains.compose.ui:ui-util:1.12.1` in android+iosArm64 resolution context.
+     */
+    @Test
+    fun `KMP library missing a platform contributes nothing to multiplatform resolution`(testInfo: TestInfo) =
+        runDrTest {
+            val uiKitNode = resolveUiUtil(testInfo, setOf(ResolutionPlatform.ANDROID, ResolutionPlatform.IOS_ARM64))
+
+            val files = uiKitNode.dependency.files(withSources = true)
+            assertTrue(files.isEmpty(), "$uiKitNode is expected to have no files: $files")
+            assertTrue(uiKitNode.children.isEmpty(), "$uiKitNode is expected to have no children")
+        }
+
+    /**
+     * This test checks that the same KMP library is used in the resolution for a platform it supports (iosArm64).
+     */
+    @Test
+    fun `KMP library is used for a platform it supports`(testInfo: TestInfo) = runDrTest {
+        val uiKitNode = resolveUiUtil(testInfo, setOf(ResolutionPlatform.IOS_ARM64))
+
+        assertTrue(uiKitNode.children.isNotEmpty(),"Dependencies of $uiKitNode are expected to be a part of the graph")
+    }
+
+    private suspend fun resolveUiUtil(testInfo: TestInfo, platforms: Set<ResolutionPlatform>): MavenDependencyNode {
+        val root = doTest(
+            testInfo,
+            dependency = "org.jetbrains.compose.ui:ui-util:1.12.1",
+            platform = platforms,
+            repositories = listOf(REDIRECTOR_MAVEN_CENTRAL, REDIRECTOR_DL_GOOGLE_ANDROID),
+            verifyMessages = false,
+        )
+        return root.distinctBfsSequence()
+            .filterIsInstance<MavenDependencyNode>()
+            .single { it.module == "ui-uikit" }
     }
 
     private fun assertEquals(@Language("text") expected: String, root: DependencyNode) =

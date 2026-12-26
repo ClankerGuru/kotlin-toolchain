@@ -11,14 +11,17 @@ import org.apache.maven.model.Model
 import org.apache.maven.model.Scm
 import org.apache.maven.model.io.xpp3.MavenXpp3Writer
 import org.codehaus.plexus.util.xml.XmlStreamWriter
+import org.jetbrains.amper.dependency.resolution.MavenCoordinates
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.BomDependency
 import org.jetbrains.amper.frontend.DefaultScopedNotation
 import org.jetbrains.amper.frontend.LocalModuleDependency
+import org.jetbrains.amper.frontend.LocalSwiftPMDependencyNotation
 import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.MavenDependencyBase
 import org.jetbrains.amper.frontend.Notation
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.RemoteSwiftPMDependencyNotation
 import org.jetbrains.amper.frontend.ancestralPath
 import org.jetbrains.amper.frontend.dr.resolver.toDrMavenCoordinates
 import org.jetbrains.amper.frontend.schema.DeveloperInfo
@@ -105,15 +108,69 @@ private fun getDependencies(
             .flatMap { it.externalDependencies }
             .distinct()
             .partition { it is BomDependency }
-        val bomPomDependencies = bomDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
-        val regularPomDependencies = regularDependencies.map { it.toPomDependency(platform, publicationCoordsOverrides) }
 
-        val dependencyManagement = if (bomDependencies.isNotEmpty()) {
+        val bomPomDependencies = bomDependencies.toDependencies(platform, publicationCoordsOverrides)
+        val regularPomDependencies = regularDependencies.toDependencies(platform, publicationCoordsOverrides)
+
+        val dependencyManagement = if (bomPomDependencies.isNotEmpty()) {
             DependencyManagement().apply { dependencies.addAll(bomPomDependencies) }
         } else null
 
         regularPomDependencies to dependencyManagement
     }
+
+/**
+ * Convert dependency notations to maven dependencies.
+ * If a dependency with the same coordinates is met several times for different scopes, then
+ * if scopes could be merged [mergedScope] only one of them is taken with merged scope, otherwise
+ * all met dependencies are taken as is.
+ */
+private fun List<Notation>.toDependencies(
+    platform: Platform,
+    publicationCoordsOverrides: PublicationCoordinatesOverrides,
+): List<Dependency> =
+    mapNotNull { notation ->
+        notation.toPomDependency(platform, publicationCoordsOverrides)
+            ?.let { DependencyWithCoordinates(it, it.toMavenCoordinates()) }
+    }.distinctBy { it.coordinates to it.dependency.scope }
+        // grouping by coordinates, dependencies inside the group might have different scopes
+        .groupBy { it.coordinates }
+        .flatMap {
+            if (it.value.size == 1)
+                [it.value.single()]
+            else {
+                val mergedScope = it.value.map { dep -> dep.dependency }.mergedScope()
+                if (mergedScope != null) {
+                    [it.value.first().also { it.dependency.scope = mergedScope }]
+                } else {
+                    it.value
+                }
+            }
+        }
+        .map { it.dependency }
+
+private class DependencyWithCoordinates(val dependency: Dependency, val coordinates: MavenCoordinates)
+
+private fun List<Dependency>.mergedScope(): String? {
+    val scopes = this.map { it.scope }.distinct()
+
+    return if (scopes.size == 1) {
+        scopes.single()
+    } else if (scopes.contains("import")) {
+        // can't merge import with anything else
+        null
+    } else if (scopes.contains("compile")) {
+        "compile"
+    } else if (scopes.contains("runtime") && scopes.contains("provided")) {
+        "compile"
+    } else if (scopes.contains("runtime")) {
+        "runtime"
+    } else if (scopes.contains("provided")) {
+        "provided"
+    } else {
+        null
+    }
+}
 
 private fun generatePomModel(
     module: AmperModule,
@@ -194,9 +251,11 @@ private fun DeveloperInfo.toMavenDeveloper(): Developer = Developer().apply {
 private fun Notation.toPomDependency(
     platform: Platform,
     publicationCoordsOverrides: PublicationCoordinatesOverrides,
-): Dependency = when (this) {
+): Dependency? = when (this) {
     is MavenDependencyBase -> toPomDependency(platform, publicationCoordsOverrides)
     is LocalModuleDependency -> toPomDependency(platform)
+    is LocalSwiftPMDependencyNotation,
+    is RemoteSwiftPMDependencyNotation -> null
     is DefaultScopedNotation -> error("Dependency type ${this::class.simpleName} is not supported for pom.xml publication")
 }
 
@@ -210,6 +269,14 @@ private fun LocalModuleDependency.toPomDependency(platform: Platform): Dependenc
     dependency.scope = mavenScopeName()
     return dependency
 }
+
+private fun Dependency.toMavenCoordinates() = MavenCoordinates(
+    groupId = groupId,
+    artifactId = artifactId,
+    version = version,
+    classifier = classifier,
+    packagingType = type
+)
 
 private fun AmperModule.singleProductionFragmentOrNull(platform: Platform) = if (platform == Platform.COMMON) {
     fragments.singleOrNull { !it.isTest && it.fragmentDependencies.isEmpty() }   

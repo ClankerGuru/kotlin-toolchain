@@ -1,0 +1,6 @@
+product: jvm/app
+
+settings:
+  jvm:
+    jdk:
+      version: <![Error] Unsupported JDK version 11. Should be at least 17.!>11<!>

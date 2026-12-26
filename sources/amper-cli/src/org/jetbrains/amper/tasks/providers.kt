@@ -9,7 +9,7 @@ import java.nio.file.Path
 /**
  * Provides JVM classes, jars, or directories to add to the compile or runtime classpath of the module.
  */
-internal interface ClasspathProvider {
+interface ClasspathProvider : TaskResult {
     /**
      * Paths to classes, jars, or directories containing compile dependencies.
      */
@@ -21,4 +21,14 @@ internal interface ClasspathProvider {
      */
     val runtimeClasspath: List<Path>
         get() = []
+
+    val classpathElementType: ClasspathElementType
+}
+
+enum class ClasspathElementType(val order: Int) {
+    LocallyCompiledClasses(order = 1),
+    GeneratedClasses(order = 2),
+    TransformedDependencies(order = 3),
+    ExternalMavenDependencies(order = 4),
+    PlatformJar(order = 5),
 }

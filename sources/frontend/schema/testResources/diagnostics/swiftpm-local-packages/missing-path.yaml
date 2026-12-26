@@ -1,0 +1,7 @@
+product:
+  type: ios/app
+
+dependencies:
+  - localSwiftPackage:
+      path:<![Error] Expected a value: `path`!><!>
+      products: [ "MyProduct" ]

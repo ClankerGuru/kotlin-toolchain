@@ -8,11 +8,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.jetbrains.amper.android.sdk.provisioning.AndroidSdkPackage
+import org.jetbrains.amper.android.sdk.provisioning.AndroidSdkPackageRequest
+import org.jetbrains.amper.android.sdk.provisioning.AndroidSdkProvider
+import org.jetbrains.amper.android.sdk.provisioning.AndroidSdkResult
+import org.jetbrains.amper.concurrency.FileMutexGroup
+import org.jetbrains.amper.concurrency.withDoubleLock
+import org.jetbrains.amper.core.AmperUserCacheRoot
+import org.jetbrains.amper.events.sink.NoopEventSink
+import org.jetbrains.amper.frontend.schema.DefaultVersions
+import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.problems.reporting.NoopProblemReporter
 import org.jetbrains.amper.processes.ProcessInput
-import org.jetbrains.amper.processes.output.ProcessOutputMode
-import org.jetbrains.amper.processes.output.ProcessOutputListener
 import org.jetbrains.amper.processes.ProcessResult
+import org.jetbrains.amper.processes.output.ProcessOutputListener
+import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runProcess
+import org.jetbrains.amper.stdlib.runtime.runOnJvmShutdown
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.test.Dirs
@@ -24,18 +36,14 @@ import java.net.ServerSocket
 import java.nio.file.Path
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import kotlin.concurrent.thread
 import kotlin.contracts.InvocationKind
 import kotlin.contracts.contract
 import kotlin.io.path.absolutePathString
-import kotlin.io.path.appendLines
-import kotlin.io.path.createDirectories
-import kotlin.io.path.createFile
 import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.pathString
-import kotlin.io.path.readLines
 import kotlin.random.Random
+import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
 
 private val binExtension = if (OsFamily.current.isWindows) ".exe" else ""
@@ -46,9 +54,8 @@ private val scriptExtension = if (OsFamily.current.isWindows) ".bat" else ""
  */
 class AndroidTools(
     val androidSdkHome: Path,
-    // We have to specify the parent directory so we can align the "old" ANDROID_SDK_HOME with ANDROID_USER_HOME.
-    // See below how this is used
-    private val androidUserHomeParent: Path,
+    private val androidUserHome: Path,
+    androidSetupCacheDir: Path,
     private val javaHome: Path,
     private val log: (String) -> Unit = ::println,
     /**
@@ -58,42 +65,51 @@ class AndroidTools(
      */
     private val killAdbOnExit: Boolean = true,
 ) {
-    private val androidUserHome: Path = androidUserHomeParent / ".android"
     private val adbExe: Path = androidSdkHome / "platform-tools/adb$binExtension"
     private val emulatorExe: Path = androidSdkHome / "emulator/emulator$binExtension"
+    private val incrementalCache = IncrementalCache(androidSetupCacheDir/ "incremental.state", codeVersion = "1")
+    private val sdkProvider = AndroidSdkProvider(
+        userCacheRoot = AmperUserCacheRoot(Dirs.userCacheRoot),
+        incrementalCache = incrementalCache,
+        sdkRoot = androidSdkHome,
+    )
 
     @Volatile
     private var shutdownHookRegistered = false
 
+
     companion object {
         /**
-         * Creates an [AndroidTools] instance backed by an Android SDK specifically provisioned for tests.
-         * If the SDK is not present, it is provisioned during the call to this function.
-         * The provisioned SDK is preserved between test runs and CI builds.
+         * Prepares [AndroidTools] instance specifically provisioned for tests.
+         * Has all the expected licenses accepted and also provides a JDK required for running tools like emulator
+         * or AVD manager.
          */
-        suspend fun getOrInstallForTests(): AndroidTools = AndroidToolsInstaller.install(
+        suspend fun prepareForTests(): AndroidTools = AndroidToolsInstaller.prepare(
             androidSdkHome = Dirs.androidTestCache / "sdk",
-            androidUserHomeParent = Dirs.androidTestCache,
+            androidUserHome = Dirs.androidTestCache / ".android",
             androidSetupCacheDir = Dirs.androidTestCache / "setup-cache",
         )
     }
 
     /**
-     * Returns a map defining Android-specific environment variables corresponding to these [AndroidTools] setup.
+     * Configures the given [environment] map for Android CLI tools to match these [AndroidTools] setup.
      * This doesn't include `JAVA_HOME`, only `ANDROID_*` variables.
      */
     // See https://developer.android.com/tools/variables
-    fun environment(): Map<String, String> = mapOf(
-        "ANDROID_HOME" to androidSdkHome.absolutePathString(),
-        "ANDROID_USER_HOME" to androidUserHome.absolutePathString(),
-        // ANDROID_HOME and ANDROID_USER_HOME should be sufficient if everything else is set to default values.
-        // However, the outside environment running the tests might have set more precise env vars (overrides).
-        // This could interfere with our test config, so we need to override them here again.
-        "ANDROID_SDK_ROOT" to androidSdkHome.absolutePathString(),
-        "ANDROID_SDK_HOME" to androidUserHomeParent.absolutePathString(),
-        "ANDROID_EMULATOR_HOME" to androidUserHome.absolutePathString(),
-        "ANDROID_AVD_HOME" to (androidUserHome / "avd").absolutePathString(),
-    )
+    fun configureEnvironment(environment: MutableMap<String, String>) {
+        environment["ANDROID_HOME"] = androidSdkHome.absolutePathString()
+        environment["ANDROID_USER_HOME"] = androidUserHome.absolutePathString()
+
+        // ANDROID_HOME and ANDROID_USER_HOME are sufficient if everything else is set to default values.
+        // However, the outside environment running the tests might have overridden those variables, which could
+        // interfere with our test config, so we need to reset them to use defaults based on our custom home.
+        environment["ANDROID_EMULATOR_HOME"] = androidUserHome.absolutePathString()
+        environment["ANDROID_AVD_HOME"] = (androidUserHome / "avd").absolutePathString()
+
+        // Obsolete vars that could be in the environment and mess with the tests
+        environment.remove("ANDROID_SDK_ROOT")
+        environment.remove("ANDROID_SDK_HOME")
+    }
 
     private fun findCmdlineToolScript(name: String): Path {
         val possibleBinDirs = listOf(
@@ -107,62 +123,60 @@ class AndroidTools(
     }
 
     /**
-     * Installs the package corresponding to the given [packageName] in this Android SDK.
+     * Checks if AVD with the given [name] exists or creates one using [apiLevel] and [arch].
+     *
+     * NB: existing AVDs are matched solely by name.
      */
-    suspend fun installSdkPackage(
-        packageName: String,
-        outputListener: ProcessOutputListener = ProcessOutputListener.NOOP,
-    ) {
-        log("Installing '$packageName' into '$androidSdkHome'...")
-        sdkmanager("--sdk_root=$androidSdkHome", packageName, outputListener = outputListener)
-            .checkExitCodeIsZero()
-    }
-
-    private suspend fun sdkmanager(
-        vararg args: String,
-        outputListener: ProcessOutputListener = ProcessOutputListener.NOOP,
-    ): ProcessResult = runAndroidSdkProcess(
-        executable = findCmdlineToolScript("sdkmanager"),
-        args = args,
-        outputListener = outputListener,
-    )
-
-    /**
-     * Accepts the Android-related license with the given [name] and [hash].
-     */
-    fun acceptLicense(name: String, hash: String) {
-        log("Accepting license '$name'...")
-        val licenseFile = androidSdkHome / "licenses" / name
-        licenseFile.parent.createDirectories()
-
-        if (!licenseFile.exists()) {
-            licenseFile.createFile()
-        }
-        if (hash !in licenseFile.readLines()) {
-            licenseFile.appendLines(listOf(hash))
-        }
-    }
-
-    /**
-     * Creates a new AVD with the given [name] and configuration.
-     */
-    suspend fun createAvd(
+    suspend fun ensureAvdExists(
         name: String,
-        apiLevel: Int = 35,
-        variant: String = "default",
-        arch: String = Arch.current.toEmulatorArch(),
-    ) {
-        // Note: this modifies .knownPackages, which might be important for caching
+        apiLevel: Int = 37,
+        arch: AndroidSdkPackageRequest.SystemImage.ImageAbi = Arch.current.toEmulatorArch(),
+        force: Boolean = true,
+    ) = FileMutexGroup.Default.withDoubleLock(androidSdkHome / "avd-creation.lock") { // We have to use file lock because multiple test processes on TC might try to create a device in parallel
+        if (name in listAvds()) return@withDoubleLock
+        println("AVD $name not found, creating a new one...")
+        val result = context(NoopProblemReporter, NoopEventSink) {
+            // Command line tools are required for AVD manager
+            sdkProvider.provision(AndroidSdkPackageRequest.CommandLineTools("latest")).getOrFail()
+            // Emulator is required to create virtual device
+            sdkProvider.provision(AndroidSdkPackageRequest.Emulator).getOrFail()
+
+            sdkProvider.provision(AndroidSdkPackageRequest.SystemImage(
+                apiLevel,
+                AndroidSdkPackageRequest.SystemImage.ServicesTag.GoogleApis,
+                arch,
+            ))
+        }
+        val androidPackage = result.getOrFail()
+
+        // TODO: Use AvdManager from SDK instead?
+        val args = buildList {
+            add("create")
+            add("avd")
+            add("--name")
+            add(name)
+            add("--package")
+            add(androidPackage.packagePath.path)
+            if (force) add("--force")
+        }
         avdmanager(
-            "create", "avd", "-n", name, "-k", "system-images;android-$apiLevel;$variant;$arch",
+            *args.toTypedArray(),
             input = ProcessInput.text("no\n"), // Do you wish to create a custom hardware profile? [no]
         ).checkExitCodeIsZero()
     }
 
+    private fun AndroidSdkResult.getOrFail(): AndroidSdkPackage = when (this) {
+        is AndroidSdkResult.Error -> fail(message)
+        is AndroidSdkResult.Success -> androidPackage
+    }
+
     /**
      * Returns the list of available AVD names.
+     *
+     * **Important:** it is possible that another AVD exists but has a broken system image. In that case, its name will
+     * not be part of the returned list, but its presence will prevent the creation of a new AVD with the same name.
      */
-    suspend fun listAvds(): List<String> = avdmanager("list", "avd", "-c")
+    private suspend fun listAvds(): List<String> = avdmanager("list", "avd", "-c")
         .checkExitCodeIsZero().stdout
         .lines()
         .filter { it.isNotBlank() }
@@ -174,11 +188,6 @@ class AndroidTools(
             input = input,
             outputListener = PrefixPrintOutputListener("avdmanager"),
         )
-
-    /**
-     * Returns whether an Android emulator is currently running.
-     */
-    suspend fun isEmulatorRunning(): Boolean = adb("devices").checkExitCodeIsZero().stdout.contains("emulator")
 
     /**
      * Runs the given [block] alongside a new Android emulator with the AVD (Android Virtual Device) identified by the
@@ -243,14 +252,12 @@ class AndroidTools(
                 "-no-audio", // audio isn't needed
                 "-wipe-data", // start fresh each time we launch the test suite
             ),
-            environment = environment() + mapOf(
-                "JAVA_HOME" to javaHome.pathString,
+            configureEnvironment = {
+                configureEnvironment(this)
+                put("JAVA_HOME", javaHome.pathString)
                 // apparently, the emulator needs to have these tools on the PATH
-                "PATH" to envPathWithPrepended(
-                    androidSdkHome / "emulator",
-                    androidSdkHome / "platform-tools",
-                ),
-            ),
+                put("PATH", envPathWithPrepended(androidSdkHome / "emulator", androidSdkHome / "platform-tools"))
+            },
             // we can't ignore stdout because some startup errors are printed there (e.g. absence of window)
             outputMode = ProcessOutputMode.listen(PrefixPrintOutputListener("emulator")),
         )
@@ -271,7 +278,7 @@ class AndroidTools(
             //    - "no devices/emulators found" (for a couple seconds)
             //    - "device offline" (for a couple seconds)
             // Then we get exit code 0 with output "1" (for the sys.boot_completed property)
-            if (result.exitCode == 0 && result.stdout.trim() == "1") {
+            if (result.exitCode.value == 0 && result.stdout.trim() == "1") {
                 return
             } else {
                 log("  (still booting...)")
@@ -296,15 +303,31 @@ class AndroidTools(
         return runAndroidSdkProcess(adbExe, *command, outputListener = outputListener)
     }
 
+    /**
+     * Runs the given AAPT2 [command].
+     *
+     * The exit code and entire output is captured in the returned [ProcessResult].
+     */
+    suspend fun aapt2(vararg command: String): ProcessResult.WithOutputs {
+        (val location) = context(NoopProblemReporter, NoopEventSink) {
+            sdkProvider.provision(AndroidSdkPackageRequest.BuildTools(DefaultVersions.androidBuildTools)).getOrFail()
+        }
+        return runAndroidSdkProcess(
+            location / "aapt2$binExtension",
+            *command,
+            outputListener = PrefixPrintOutputListener("aapt2"),
+        )
+    }
+
     private fun registerAdbShutdownOnExit() {
         shutdownHookRegistered = true
-        Runtime.getRuntime().addShutdownHook(thread(start = false) {
+        runOnJvmShutdown {
             // We cannot use async-process helpers while the JVM is shutting down, because they are automatically
             // cleaned up on JVM exit, so it would immediately fail.
             // This is why we use a plain ProcessBuilder here.
             @Suppress("SSBasedInspection")
             ProcessBuilder(adbExe.pathString, "kill-server").inheritIO().start()
-        })
+        }
     }
 
     private suspend fun runAndroidSdkProcess(
@@ -314,7 +337,10 @@ class AndroidTools(
         outputListener: ProcessOutputListener,
     ): ProcessResult.WithOutputs = runProcess(
         command = listOf(executable.pathString) + args,
-        environment = environment() + mapOf("JAVA_HOME" to javaHome.pathString),
+        configureEnvironment = {
+            configureEnvironment(this)
+            put("JAVA_HOME", javaHome.pathString)
+        },
         input = input,
         outputMode = ProcessOutputMode.listenAndCapture(listener = outputListener),
     )
@@ -341,19 +367,6 @@ class Emulator(
     }
 
     /**
-     * Uninstalls the application with the given [packageName].
-     *
-     * If [ignoreFailures] is true (the default), the exit code of the `adb uninstall` command is not checked.
-     * This is useful to avoid failing if the package is not found (already not installed).
-     */
-    suspend fun uninstall(packageName: String, ignoreFailures: Boolean = true) {
-        val result = adb("uninstall", packageName, outputListener = PrefixPrintOutputListener("adb uninstall"))
-        if (!ignoreFailures) {
-            result.checkExitCodeIsZero()
-        }
-    }
-
-    /**
      * Returns the last [nSeconds] seconds of logcat output at warning level or above.
      */
     suspend fun logcatLastNSeconds(nSeconds: Int): String {
@@ -370,7 +383,7 @@ class Emulator(
     }
 }
 
-fun Arch.toEmulatorArch(): String = when(this) {
-    Arch.X64 -> "x86_64"
-    Arch.Arm64 -> "arm64-v8a"
+fun Arch.toEmulatorArch(): AndroidSdkPackageRequest.SystemImage.ImageAbi = when(this) {
+    Arch.X64 -> AndroidSdkPackageRequest.SystemImage.ImageAbi.X86_64
+    Arch.Arm64 -> AndroidSdkPackageRequest.SystemImage.ImageAbi.Arm64V8A
 }

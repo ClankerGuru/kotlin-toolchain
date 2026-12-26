@@ -11,14 +11,17 @@ import org.jetbrains.amper.problems.reporting.DiagnosticId
  */
 enum class TreeDiagnosticId : DiagnosticId {
     AliasesAreNotSupported,
+    BlankValueNotAllowed,
     CompoundKeysAreNotSupported,
     ConflictingProperties,
     ExpectedKeyValue,
     ExpectedSingleKeyValuePair,
+    DeprecatedEnumValue,
     DeprecatedProperty,
     InvalidPath,
     InvalidPathBackslash,
     InvalidProjectRootRelativePath,
+    MalformedYaml,
     MappingKeyIsMissing,
     MappingShouldHaveSingleKeyValue,
     MissingValue,
@@ -62,4 +65,5 @@ enum class TreeDiagnosticId : DiagnosticId {
     MavenCoordinatesShouldBuildValidPath,
     MissingTaskActionType,
     WrongDependencyFormat,
+    SwiftPMDependencyIsNotSupported,
 }

@@ -26,10 +26,10 @@ internal fun NativeTestRunSettings.toNativeTestExecutableArgs(): List<String> = 
 }
 
 private fun List<TestFilter>.toTestFilterArg(): String? {
-    if (isEmpty()) {
+    val nativeFilters = mapNotNull { it.toKNativeTestFilter() }
+    if (nativeFilters.isEmpty()) {
         return null
     }
-    val nativeFilters = map { it.toKNativeTestFilter() }
     val includeFilters = nativeFilters.filter { it.mode == FilterMode.Include }.joinToString(":") { it.pattern }
     val excludeFilters = nativeFilters.filter { it.mode == FilterMode.Exclude }.joinToString(":") { it.pattern }
 
@@ -42,15 +42,26 @@ private fun List<TestFilter>.toTestFilterArg(): String? {
 
 private data class KNativeTestFilter(val pattern: String, val mode: FilterMode)
 
-private fun TestFilter.toKNativeTestFilter(): KNativeTestFilter = when (this) {
+/**
+ * Converts this [TestFilter] to a Kotlin/Native test filter, or returns null if it cannot be expressed as one.
+ */
+private fun TestFilter.toKNativeTestFilter(): KNativeTestFilter? = when (this) {
     is TestFilter.SpecificTestInclude -> KNativeTestFilter(
         pattern = toKotlinNativeFormat(),
+        mode = FilterMode.Include,
+    )
+    is TestFilter.SpecificSuiteInclude -> KNativeTestFilter(
+        pattern = "${fullyQualifiedName.replace('/', '.')}.*",
         mode = FilterMode.Include,
     )
     is TestFilter.SuitePattern -> KNativeTestFilter(
         pattern = "${pattern.replace('/', '.')}.*",
         mode = mode,
     )
+    // Kotlin/Native tests have no notion of tags, so tag filters cannot be expressed as native test filters.
+    // They are instead taken into account as a whole to decide whether to run the test executable at all,
+    // see shouldRunNativeTests().
+    is TestFilter.TagExpression -> null
 }
 
 private fun TestFilter.SpecificTestInclude.toKotlinNativeFormat(): String {

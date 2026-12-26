@@ -8,6 +8,7 @@ apply:
 
 dependencies:
   - //sources/amper-problem-reporting: exported
+  - //sources/amper-events: exported
   - //sources/core
   - //sources/frontend-api: exported
   - //sources/libraries/concurrency
@@ -16,13 +17,19 @@ dependencies:
   - //sources/libraries/serialization-extended
   - //sources/libraries/system-info
   - //sources/libraries/telemetry
+  - $kotlin.serialization.json
   - $libs.kotlinx.coroutines.core
   - $libs.slf4j.api
 
 test-dependencies:
   - //sources/test-base
   - $libs.junit.jupiter.params
+  - $libs.system.stubs.jupiter
 
 settings:
   kotlin:
-    serialization: json
+    serialization: enabled
+  jvm:
+    test:
+      # The System stubs test library uses an agent to dynamically set env vars / system props
+      freeJvmArgs: [ -XX:+EnableDynamicAgentLoading ]

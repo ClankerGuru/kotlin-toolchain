@@ -15,12 +15,16 @@ import org.jetbrains.amper.cli.terminal.printSuccessfulPublicationToMavenLocal
 import org.jetbrains.amper.cli.terminal.printSuccessfulPublicationToRemoteMaven
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.dependency.resolution.MavenLocalRepository
+import org.jetbrains.amper.engine.ExecutionPool
+import org.jetbrains.amper.engine.ModuleTaskName
 import org.jetbrains.amper.engine.PublishTask
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.PublicationRepository
 import org.jetbrains.amper.frontend.aomBuilder.readCredentials
+import org.jetbrains.amper.frontend.doCapitalize
 import org.jetbrains.amper.frontend.isMavenLocal
 import org.jetbrains.amper.frontend.publishingSettings
 import org.jetbrains.amper.frontend.schema.Checksum
@@ -29,9 +33,11 @@ import org.jetbrains.amper.maven.publish.createPlexusContainer
 import org.jetbrains.amper.maven.publish.deployToRemoteRepo
 import org.jetbrains.amper.maven.publish.installToMavenLocal
 import org.jetbrains.amper.problems.reporting.ProblemReporter
+import org.jetbrains.amper.stdlib.collections.joinToString
 import org.jetbrains.amper.tasks.MavenPublishable
-import org.jetbrains.amper.tasks.PrepareMavenPublishablesTask
+import org.jetbrains.amper.tasks.MavenPublishablesResult
 import org.jetbrains.amper.tasks.TaskResult
+import org.jetbrains.amper.tasks.native.swiftpm.checkNoPublishedLocalSwiftPackages
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.telemetry.useWithoutCoroutines
@@ -57,21 +63,31 @@ private val artifactComparator = compareBy<Artifact>(
 )
 
 class MavenPublishTask(
-    override val taskName: TaskName,
+    override val taskName: Name,
     override val module: AmperModule,
     val targetRepository: PublicationRepository,
     private val incrementalCache: IncrementalCache,
     private val terminal: Terminal,
-) : PublishTask {
+    private val publishablesDependency: TaskDependency<MavenPublishablesResult>,
+) : PublishTask<MavenPublishTask.Result> {
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
 
     override val targetRepositoryId: String
         get() = targetRepository.id
 
+    override val publishesToLocalRepository: Boolean
+        get() = targetRepository.isMavenLocal
+
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
+    override suspend fun run(): Result {
+        // The 'publish' command checks this upfront to fail fast, but this task can also be run directly.
+        if (!publishesToLocalRepository) {
+            module.checkNoPublishedLocalSwiftPackages(targetRepositoryId)
+        }
+
         val localRepositoryPath = mavenLocalRepository.repository
-        val artifacts = dependenciesResult.filterIsInstance<PrepareMavenPublishablesTask.Result>()
-            .flatMap { it.publishables }
+        val artifacts = publishablesDependency.result.publishables
             // todo (AB) : [AMPER-719] Check if we could disable checksums generation in Eclise Aether library
             //  and reuse what is already calculated by PrepareMavenPublishablesTask.
             .filterNot { it.isChecksum } // the Eclise Aether library generates checksums on its own
@@ -90,7 +106,7 @@ class MavenPublishTask(
          * > option has been removed. Details can be found in MINSTALL-143.
          */
         spanBuilder("Maven publish").use {
-            context(getPlexusContainer(executionContext)) {
+            context(getPlexusContainer()) {
                 if (targetRepository.isMavenLocal) {
                     installToMavenLocal(artifacts, localRepositoryPath)
                 } else {
@@ -149,9 +165,6 @@ class MavenPublishTask(
         }
     }
 
-    private fun PrepareMavenPublishablesTask.Result.mavenArtifacts(): List<Artifact> =
-        publishables.map { it.toMavenArtifact() }
-
     private fun MavenPublishable.toMavenArtifact(): Artifact = DefaultArtifact(
         coordinates.groupId,
         coordinates.artifactId,
@@ -181,10 +194,11 @@ class MavenPublishTask(
     companion object {
         private val plexusContainerCache = ConcurrentHashMap<String, PlexusContainer>()
 
-        suspend fun getPlexusContainer(executionContext: TaskGraphExecutionContext): PlexusContainer =
-            plexusContainerCache.getOrPut(executionContext.executionId) {
+        context(executionContext: TaskGraphExecutionContext)
+        suspend fun getPlexusContainer(): PlexusContainer =
+            plexusContainerCache.getOrPut(executionContext.executionUtils.executionId) {
                 createPlexusContainer().also { container ->
-                    executionContext.addPostGraphExecutionHook {
+                    executionContext.executionUtils.addPostGraphExecutionHook {
                         spanBuilder("Dispose of Maven's PlexusContainer").use {
                             container.dispose()
                         }
@@ -194,4 +208,10 @@ class MavenPublishTask(
     }
 
     private val logger = LoggerFactory.getLogger(javaClass)
+
+    class Name(module: AmperModule, repositoryId: String) : ModuleTaskName<Result>(
+        module = module,
+        internalName = "publishTo${repositoryId.doCapitalize()}",
+        operationMoniker = "publishing to `$repositoryId`",
+    )
 }

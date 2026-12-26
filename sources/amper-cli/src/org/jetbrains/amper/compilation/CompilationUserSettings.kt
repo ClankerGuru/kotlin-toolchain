@@ -8,7 +8,9 @@ import kotlinx.serialization.Serializable
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.api.TraceableString
-import org.jetbrains.amper.frontend.schema.kotlin.KotlinVersion
+import org.jetbrains.amper.frontend.schema.kotlin.ExplicitApiMode
+import org.jetbrains.amper.frontend.schema.KotlinLanguageVersion
+import org.jetbrains.amper.frontend.schema.KotlinVersion
 
 @Serializable // makes it convenient to include in the input properties of the incremental cache state
 internal data class CompilationUserSettings(
@@ -19,12 +21,13 @@ internal data class CompilationUserSettings(
 
 @Serializable
 internal data class KotlinUserSettings(
-    val compilerVersion: String,
-    val languageVersion: KotlinVersion?,
-    val apiVersion: KotlinVersion?,
+    val compilerVersion: KotlinVersion,
+    val languageVersion: KotlinLanguageVersion?,
+    val apiVersion: KotlinLanguageVersion?,
     val compileIncrementally: Boolean,
     val allWarningsAsErrors: Boolean,
     val suppressWarnings: Boolean,
+    val explicitApi: ExplicitApiMode,
     val debug: Boolean?,
     val optimization: Boolean?,
     val verbose: Boolean,
@@ -35,7 +38,9 @@ internal data class KotlinUserSettings(
     val storeJavaParameterNames: Boolean,
     val freeCompilerArgs: List<String>,
     val compilerPlugins: List<SCompilerPluginConfig>,
-)
+) {
+    val effectiveLanguageVersion get() = languageVersion ?: compilerVersion.languageVersion
+}
 
 @Serializable
 internal data class JavaUserSettings(
@@ -81,6 +86,9 @@ internal fun Fragment.serializableKotlinSettings(): KotlinUserSettings = KotlinU
     compileIncrementally = settings.kotlin.compileIncrementally,
     allWarningsAsErrors = settings.kotlin.allWarningsAsErrors,
     suppressWarnings = settings.kotlin.suppressWarnings,
+    // The explicit API mode is deliberately ignored for test sources: other modules cannot depend on them, so they
+    // have no public API to speak of. This spares users from disabling the mode in their test-settings.
+    explicitApi = if (isTest) ExplicitApiMode.Disable else settings.kotlin.explicitApi,
     debug = settings.kotlin.debug,
     optimization = settings.kotlin.optimization, // only valid for native anyway
     verbose = settings.kotlin.verbose,

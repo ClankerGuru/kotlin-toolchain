@@ -12,19 +12,16 @@ dependencies:
   - //sources/amper-problem-reporting
   - //sources/core: exported
   - //sources/extensibility/amper-extensibility-schema-model: exported
-  - //sources/libraries/stdlib-extended
-  - $libs.intellij.platform.core
-  - $libs.intellij.platform.util
+  - //sources/libraries/stdlib-extended: compile-only
+  - //sources/amper-swift-pm-resolution-model
   - $libs.maven.artifact
 
 test-dependencies:
-  - //sources/core-intellij
-  - //sources/frontend/plain/yaml-psi
   - //sources/test-base
-  - $libs.intellij.platform.coreImpl
 
 settings:
   kotlin:
+    serialization: enabled
     optIns:
       - org.jetbrains.amper.frontend.schema.DiscouragedDirectDefaultVersionAccess # the frontend API is the intended place for it
   jvm:

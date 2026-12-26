@@ -4,20 +4,34 @@
 
 package org.jetbrains.amper.cli
 
-import com.github.ajalt.clikt.command.SuspendingCliktCommand
 import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parsers.CommandLineParser
+import com.github.ajalt.mordant.markdown.Markdown
 import com.github.ajalt.mordant.terminal.Terminal
-import org.jetbrains.amper.buildinfo.AmperBuild
+import io.ktor.util.logging.*
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
+import org.jetbrains.amper.cli.analytics.CliFusReporter
+import org.jetbrains.amper.cli.analytics.runAndReportFusCommandResult
+import org.jetbrains.amper.cli.analytics.toInvokedCommand
+import org.jetbrains.amper.cli.commands.LogsDirAwareInternalError
 import org.jetbrains.amper.cli.commands.RootCommand
 import org.jetbrains.amper.cli.logging.withoutConsoleLogging
+import org.jetbrains.amper.cli.shutdown.CliShutdownManager
 import org.jetbrains.amper.cli.telemetry.TelemetryEnvironment
+import org.jetbrains.amper.cli.terminal.createMordantTerminal
+import org.jetbrains.amper.concurrency.use
 import org.jetbrains.amper.core.AmperUserCacheRoot
+import org.jetbrains.amper.system.info.SystemInfo
+import org.jetbrains.amper.system.info.exitCodeForCtrlC
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.slf4j.LoggerFactory
 import java.lang.management.ManagementFactory
+import kotlin.coroutines.cancellation.CancellationException
+import java.nio.file.Path
 import java.time.Instant
 import kotlin.system.exitProcess
 
@@ -58,19 +72,38 @@ suspend fun main(args: Array<String>) {
                 val rootCommand = spanBuilder("Initialize CLI command definitions").use {
                     RootCommand()
                 }
-                rootCommand.mainWithTelemetry(args)
+                coroutineScope {
+                    rootCommand.commandChainExecutionScope = this
+                    CliShutdownManager.registerCleanup("Canceling & awaiting dangling coroutines") {
+                        rootCommand.commandChainExecutionScope.coroutineContext.job.cancelAndJoin()
+                    }
+                    // The FUS reporter must be closed inside this scope, because closing it cancels its coroutines,
+                    // which are children of this scope. Otherwise, this scope would wait for them forever.
+                    CliFusReporter.use {
+                        rootCommand.mainWithTelemetry(args)
+                    }
+                }
             }
     } catch (e: ExitProcessButCloseTelemetrySpansException) {
         exitProcess(e.exitCode)
     } catch (e: UserReadableError) {
-        printUserError(e.message, e.cause)
-        // See `resultsOrThrowCombinedError`
-        e.suppressedExceptions
-            .filterIsInstance<UserReadableError>()
-            .forEach { printUserError(it.message, it.cause) }
-        exitProcess(e.exitCode)
+        handleUserError(e)
+    } catch (e: LogsDirAwareInternalError) {
+        val effectiveException = e.cause
+        if (effectiveException is UserReadableError) {
+            handleUserError(effectiveException)
+        } else {
+            printInternalError(effectiveException, e.logsDir)
+            exitProcess(1)
+        }
+    } catch (_: CancellationException) {
+        // We reach this place when the CliShutdownManager cancels the commandChainExecutionScope (which makes the scope
+        // above rethrow the cancellation exception). We should just terminate gracefully in this case.
+        // This happens when the user presses Ctrl+C while the terminal is not in raw mode (we don't capture the Ctrl+C
+        // and the regular SIGINT signal terminates the JVM without exception).
+        exitProcess(SystemInfo.CurrentHost.family.exitCodeForCtrlC)
     } catch (e: Exception) {
-        printInternalError(e)
+        printInternalError(e, logsDir = null)
         exitProcess(1)
     }
 }
@@ -80,19 +113,24 @@ suspend fun main(args: Array<String>) {
  */
 // This implementation is inlined from CoreSuspendingCliktCommand.main() and CommandLineParser.main()
 // to isolate the parsing of CLI arguments for telemetry purposes.
-private suspend fun SuspendingCliktCommand.mainWithTelemetry(args: Array<String>) {
+private suspend fun RootCommand.mainWithTelemetry(args: Array<String>) {
     val command = this
     val result = spanBuilder("Parse CLI arguments").use { span ->
         CommandLineParser.parse(command, args.asList()).also { r ->
             span.setListAttribute("errors", r.invocation.errors.map { it.toString() })
         }
     }
+    val invokedCommand = result.invocation.toInvokedCommand()
+    command.invokedCommand = invokedCommand
+
     spanBuilder("Run command")
-        .setAttribute("command", result.invocation.command.commandName)
-        .setListAttribute("subcommands", result.invocation.subcommandInvocations.map { it.command.commandName })
+        .setAttribute("command", invokedCommand?.name ?: "(root)")
+        .setListAttribute("subcommands", invokedCommand?.subcommands ?: [])
         .use {
             try {
-                CommandLineParser.run(result.invocation) { it.run() }
+                runAndReportFusCommandResult(invokedCommand) {
+                    CommandLineParser.run(result.invocation) { it.run() }
+                }
             } catch (e: CliktError) {
                 command.echoFormattedHelp(e)
 
@@ -116,24 +154,48 @@ private suspend fun SuspendingCliktCommand.mainWithTelemetry(args: Array<String>
  */
 private class ExitProcessButCloseTelemetrySpansException(val exitCode: Int) : RuntimeException()
 
-private fun printUserError(message: String, cause: Throwable?) {
-    printRedToStderr("\nERROR: $message")
+private fun handleUserError(e: UserReadableError): Nothing {
+    // See `resultsOrThrowCombinedError`
+    val otherException = e.suppressedExceptions.filterIsInstance<UserReadableError>()
+    try {
+        val terminal = createMordantTerminal()
+        terminal.printUserError(e)
+        otherException.forEach { terminal.printUserError(it) }
+    } catch (terminalException: Exception) {
+        logger.error(e)
+        otherException.forEach { logger.error(it) }
+        withoutConsoleLogging {
+            logger.error("Failed to create terminal", terminalException)
+        }
+    }
+    exitProcess(e.exitCode)
+}
+
+private fun Terminal.printUserError(e: UserReadableError) {
+    if (e.isMarkdown) {
+        print(theme.danger("\nERROR: "), stderr = true)
+        println(Markdown(e.message), stderr = true)
+    } else {
+        println(theme.danger("\nERROR: ${e.message}"), stderr = true)
+    }
     withoutConsoleLogging {
-        logger.error(message, cause)
+        logger.error(e.message, e.cause)
     }
 }
 
-private fun printInternalError(e: Exception) {
-    if (AmperBuild.isSNAPSHOT) {
-        // For dev-oriented builds the error needs to be accessible immediately.
-        // Not: we do not rely on console logging here, because the internal error could have occurred before it's set up
-        printRedToStderr("\nInternal error:")
-        e.printStackTrace()
-    } else {
-        // we avoid showing a scary stacktrace in the terminal, but we still provide it in the logs
-        printRedToStderr("\nInternal error: $e\n\nPlease check the build logs for the full stacktrace, " +
-                "and if possible file a bug report at https://youtrack.jetbrains.com/newIssue?project=AMPER")
+private fun printInternalError(e: Throwable, logsDir: Path?) {
+    // Note: we do not rely on console logging here, because the internal error could have occurred before it's set up
+    printRedToStderr("\nInternal error:")
+    e.printStackTrace()
+
+    val message = buildString {
+        append("\nPlease file a bug report at https://youtrack.jetbrains.com/newIssue?project=KTC")
+        if (logsDir != null) {
+            appendLine(", and attach your logs from $logsDir")
+        }
     }
+    printRedToStderr(message)
+
     withoutConsoleLogging {
         logger.error("Internal error:", e)
     }

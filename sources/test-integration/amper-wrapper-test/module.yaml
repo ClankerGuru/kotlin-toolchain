@@ -9,11 +9,6 @@ test-dependencies:
   - //sources/amper-jdk-provisioning
   - //sources/amper-wrapper
   - //sources/core
+  - //sources/libraries/stdlib-extended
   - //sources/libraries/system-info
   - //sources/test-base
-
-tasks:
-  testJvm:
-    # android gradle plugin is required for Android part of backend
-    # fully built zip cli dist is required for wrapper tests and it's published to maven local
-    dependsOn: [ :amper-android-gradle-plugin:publishJvmToMavenLocal, :amper-cli:uploadLocal@amper-distribution ]

@@ -5,7 +5,7 @@
 package org.jetbrains.amper.frontend.tree.reading
 
 import org.jetbrains.amper.frontend.api.Trace
-import org.jetbrains.amper.frontend.api.asTrace
+import org.jetbrains.amper.frontend.asFileBuildProblemSource
 import org.jetbrains.amper.frontend.contexts.Contexts
 import org.jetbrains.amper.frontend.contexts.EmptyContexts
 import org.jetbrains.amper.frontend.contexts.PlatformCtx
@@ -33,7 +33,7 @@ internal fun parseObject(
     if (!allowTypeTag) {
         value.tag?.let { tag ->
             if (!tag.text.startsWith("!!")) {  // Standard "!!" tags are reported in `parseValue`
-                reportParsing(tag, TreeDiagnosticId.TagsAreNotSupported, "validation.structure.unsupported.tag")
+                reportParsing(tag.trace, TreeDiagnosticId.TagsAreNotSupported, "validation.structure.unsupported.tag")
             }
         }
     }
@@ -45,7 +45,7 @@ internal fun parseObject(
             val argumentType = fromKeyProperty.type as SchemaType.ScalarType // should be scalar by design
             listOf(
                 KeyValue(
-                    key.asTrace(),
+                    key.trace,
                     value = parseNode(key, argumentType),
                     propertyDeclaration = fromKeyProperty,
                     trace = keyValueTrace,
@@ -84,8 +84,10 @@ private fun parseMavenCoordinates(
     key: YamlValue.Scalar,
     keyValueTrace: Trace,
 ): List<KeyValue>? {
-    if (!validateAndReportMavenCoordinates(key.psi, key.textValue)) return null
-    val coordinatesParts = key.textValue.split(":")
+    if (!validateAndReportMavenCoordinates(key.trace.asFileBuildProblemSource(), key.textValue)) return null
+    val coordsAndPackaging = key.textValue.split("@")
+    val coordinatesParts = coordsAndPackaging.first().split(":")
+    val packagingType = coordsAndPackaging.getOrNull(1)
     val groupId = coordinatesParts[0]
     val artifactId = coordinatesParts[1]
     val version = coordinatesParts.getOrNull(2)
@@ -95,10 +97,11 @@ private fun parseMavenCoordinates(
         artifactId to SchemaMavenCoordinates::artifactId.name,
         version to SchemaMavenCoordinates::version.name,
         classifier to SchemaMavenCoordinates::classifier.name,
+        packagingType to SchemaMavenCoordinates::packagingType.name,
     ).mapNotNull { [keyValue, keyName] ->
         KeyValue(
             key = keyName,
-            keyTrace = key.asTrace(),
+            keyTrace = key.trace,
             value = keyValue?.let { stringNode(key, null, it) }
                 ?: return@mapNotNull null,
             parentType = declaration,
@@ -129,7 +132,7 @@ private fun parseObjectWithCustomKeyParsing(
                 )
                 return errorNode(value, type)
             }
-            val keyValuesFromKey = customKeyParser(argKeyValue.key, value.asTrace())
+            val keyValuesFromKey = customKeyParser(argKeyValue.key, value.trace)
             // If we can't parse the key properly, then we should treat it as an error.    
                 ?: return errorNode(value, type)
             val nestedRemainingObject = argKeyValue.value
@@ -137,11 +140,11 @@ private fun parseObjectWithCustomKeyParsing(
                 ?: return errorNode(value, type)
             remainingProperties.copy(
                 children = (keyValuesFromKey) + remainingProperties.children,
-                trace = argKeyValue.asTrace(),
+                trace = argKeyValue.trace,
             )
         }
         is YamlValue.Scalar -> {
-            val keyValuesFromKey = customKeyParser(value, value.asTrace())
+            val keyValuesFromKey = customKeyParser(value, value.trace)
             // If we can't parse the key properly, then we should treat it as an error.
                 ?: return errorNode(value, type)
             objectNode(
@@ -186,8 +189,8 @@ private fun parseObjectFromMap(value: YamlValue.Mapping, type: SchemaType.Object
 
             // Try to parse as much as possible on the best-effort basis
             return KeyValue(
-                keyTrace = key.asTrace(),
-                trace = keyValue.asTrace(),
+                keyTrace = key.trace,
+                trace = keyValue.trace,
                 key = propertyName,
                 value = parseNodeFromKeyValue(
                     keyValue = keyValue,
@@ -206,8 +209,8 @@ private fun parseObjectFromMap(value: YamlValue.Mapping, type: SchemaType.Object
             return null
         }
         return KeyValue(
-            keyTrace = key.asTrace(),
-            trace = keyValue.asTrace(),
+            keyTrace = key.trace,
+            trace = keyValue.trace,
             value = parseNodeFromKeyValue(keyValue, property.type, explicitContexts = propertyContexts),
             propertyDeclaration = property,
         )
@@ -250,7 +253,7 @@ private fun parseObjectFromScalarShorthand(
         return errorNode(scalar, type)
     }
 
-    val trace = scalar.asTrace()
+    val trace = scalar.trace
     return objectNode(
         children = listOf(
             KeyValue(
@@ -275,7 +278,7 @@ private fun parseObjectFromListShorthand(
     if (listShorthandProperty != null) {
         val propertyType = listShorthandProperty.type as SchemaType.ListType
         // At this point we are committed to read this as a shorthand, so
-        val trace = sequence.asTrace()
+        val trace = sequence.trace
         return objectNode(
             children = listOfNotNull(
                 KeyValue(
@@ -317,7 +320,7 @@ internal fun parsePropertyKeyContexts(
             "test-dependencies" -> "dependencies" to true
             else -> keyWithoutContext to false
         }
-        val trace = key.psi.asTrace()
+        val trace = key.trace
         return mappedName to buildSet {
             if (requiresTestContext) add(TestCtx(trace))
             if (context != null) add(PlatformCtx(context, trace))

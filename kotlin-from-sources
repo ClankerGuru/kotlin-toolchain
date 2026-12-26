@@ -42,15 +42,15 @@ case "$(uname)" in
     ;;
 esac
 
-# Prints a status of all sources files impacting the Amper build
+# Prints a status of all sources files impacting the Kotlin Toolchain build
 current_state() {
   # scan sources directory
   find "$script_dir/sources" '(' -name test-integration -o -name build -o -name build-from-sources -o -name .git -o -name .idea ')' -prune -o -type f -print0 | \
    xargs -0 stat "${stat_format[@]}"
-  stat "${stat_format[@]}" "$script_dir/project.yaml"
+  stat "${stat_format[@]}" "$script_dir/project.yaml" "$script_dir/libs.versions.toml"
 }
 
-# Do not rebuild Amper if nothing changed
+# Do not rebuild the Kotlin Toolchain if nothing changed
 up_to_date_file="$script_dir/build/up-to-date-from-sources-wrapper.txt"
 current="$(current_state)"
 if [ ! -f "$up_to_date_file" ] || [ "$(cat "$up_to_date_file")" != "$current" ]; then
@@ -68,8 +68,7 @@ if [ ! -f "$up_to_date_file" ] || [ "$(cat "$up_to_date_file")" != "$current" ];
   fi
 
   echo "Building Kotlin Toolchain distribution from sources..."
-  # Amper needs a published Amper Android Gradle plugin support for the delegated Gradle builds
-  if (cd "$script_dir" && ./kotlin --log-level=warn do buildUnpackedDistribution && ./kotlin --log-level=warn publish -m amper-android-gradle-plugin mavenLocal); then
+  if (cd "$script_dir" && ./kotlin --log-level=warn do buildUnpackedDistribution); then
     current_state >"$up_to_date_file"
   else
     build_exit=$?
@@ -91,6 +90,7 @@ fi
 
 launcher_script="$script_dir/build/tasks/_amper-cli_buildUnpacked@amper-distribution/dist/bin/launcher.sh"
 
+KOTLIN_FROM_SOURCES=true \
 KOTLIN_CLI_WRAPPER_PATH="$(realpath "$0")" \
-AMPER_BUILD_DIR=build-from-sources \
+KOTLIN_TOOLCHAIN_BUILD_DIR=build-from-sources \
 exec /bin/sh "$launcher_script" "$@"

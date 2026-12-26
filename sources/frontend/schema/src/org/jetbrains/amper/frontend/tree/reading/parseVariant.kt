@@ -4,6 +4,7 @@
 
 package org.jetbrains.amper.frontend.tree.reading
 
+import org.jetbrains.amper.frontend.asFileBuildProblemSource
 import org.jetbrains.amper.frontend.contexts.Contexts
 import org.jetbrains.amper.frontend.schema.SchemaMavenCoordinates
 import org.jetbrains.amper.frontend.tree.TreeDiagnosticId
@@ -12,7 +13,9 @@ import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.B
 import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.Catalog
 import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.Failed
 import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.Local
+import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.LocalSwiftPackage
 import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.Maven
+import org.jetbrains.amper.frontend.tree.reading.DependencyTypeInferenceResult.SwiftPackage
 import org.jetbrains.amper.frontend.types.SchemaObjectDeclaration
 import org.jetbrains.amper.frontend.types.SchemaType
 import org.jetbrains.amper.frontend.types.SchemaVariantDeclaration
@@ -32,6 +35,8 @@ internal fun parseVariant(
     // Do not parse directly, delegate to another branch for composability and DRY
     DeclarationOfVariantDependency -> when (inferDependencyType(value, isScoped = true)) {
         Bom -> parseObject(value, type.checkSubType(DeclarationOfBomDependency))
+        LocalSwiftPackage -> parseObject(value, type.checkSubType(DeclarationOfLocalSwiftPMDependencySchema))
+        SwiftPackage -> parseObject(value, type.checkSubType(DeclarationOfRemoteSwiftPMDependencySchema))
         Failed -> {
             reportParsing(
                 value,
@@ -51,6 +56,14 @@ internal fun parseVariant(
             reportParsing(value, TreeDiagnosticId.BomIsNotSupported, "unexpected.bom")
             errorNode(value, type)
         }
+        LocalSwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
+        SwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
         Failed -> {
             reportParsing(
                 value,
@@ -66,6 +79,14 @@ internal fun parseVariant(
         // Do not parse directly, delegate to another branch for composability and DRY
         Maven, Catalog -> parseVariant(value, type.checkSubType(DeclarationOfVariantUnscopedExternalDependency))
         Bom -> parseObject(value, type.checkSubType(DeclarationOfUnscopedBomDependency))
+        LocalSwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
+        SwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
         Failed -> {
             reportParsing(
                 value,
@@ -87,6 +108,14 @@ internal fun parseVariant(
             reportParsing(value, TreeDiagnosticId.BomIsNotSupported, "unexpected.bom")
             errorNode(value, type)
         }
+        LocalSwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
+        SwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
         Failed -> {
             reportParsing(
                 value,
@@ -105,6 +134,14 @@ internal fun parseVariant(
             reportParsing(value, TreeDiagnosticId.BomIsNotSupported, "unexpected.bom")
             errorNode(value, type)
         }
+        LocalSwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
+        SwiftPackage -> {
+            reportParsing(value, TreeDiagnosticId.SwiftPMDependencyIsNotSupported, "unexpected.swift.package")
+            errorNode(value, type)
+        }
         Failed -> {
             reportParsing(
                 value,
@@ -117,7 +154,7 @@ internal fun parseVariant(
     is TaskActionVariantDeclaration -> {
         val tag = value.tag
         if (tag == null) {
-            reporter.reportMessage(MissingTaskActionType(element = value.psi, taskActionType = type.declaration))
+            reporter.reportMessage(MissingTaskActionType(source = value.trace.asFileBuildProblemSource(), taskActionType = type.declaration))
             return errorNode(value, type)
         }
         val requestedTypeName = tag.text.removePrefix("!")
@@ -125,7 +162,7 @@ internal fun parseVariant(
         if (variant == null) {
             reporter.reportMessage(
                 InvalidTaskActionType(
-                    element = tag,
+                    source = tag.trace.asFileBuildProblemSource(),
                     invalidType = requestedTypeName,
                     taskActionType = type.declaration,
                 )
@@ -160,21 +197,35 @@ internal enum class DependencyTypeInferenceResult {
     /** has a single 'bom' property **/
     Bom,
 
+    /** Swift package on the file system **/
+    LocalSwiftPackage,
+
+    /** Swift package from a repository or a Swift Package Registry **/
+    SwiftPackage,
+
     /** type inference is failed - the value has no chance to be correctly parsed as any type */
     Failed,
 }
 
 context(_: Contexts, _: ParsingConfig, _: ProblemReporter)
-private fun inferDependencyType(psi: YamlValue, isScoped: Boolean): DependencyTypeInferenceResult = when (psi) {
+private fun inferDependencyType(value: YamlValue, isScoped: Boolean): DependencyTypeInferenceResult = when (value) {
     is YamlValue.Mapping ->
         // First, try to find known keys.
-        tryInferTypeFromKnownKeys(psi)
-        // Then try to infer a type from the key text value. Fail if we know dependency can't have scope (thus only [YamlValue.Scalar] should be here).
-            ?: (if (isScoped) psi.keyValues.singleOrNull()?.key?.psi?.text?.let { inferDependencyTypeFromStringKey(it) } else Failed)
+        tryInferTypeFromKnownKeys(value)
+        // Then try to infer a type from the key text value. Only a scoped dependency can be written as
+        // a mapping like `groupId: { groupId: ..., artifactId: ... }`: an unscoped one (which can only
+        // be a [YamlValue.Scalar] here) has no keys to infer the type from, so it fails right away.
+            ?: (if (isScoped) value.keyValues.singleOrNull()?.key?.keyText?.let { inferDependencyTypeFromStringKey(it) } else Failed)
             ?: Failed
-    is YamlValue.Scalar -> inferDependencyTypeFromStringKey(psi.textValue)
+    is YamlValue.Scalar -> inferDependencyTypeFromStringKey(value.textValue)
     else -> Failed
 }
+
+/**
+ * The text of the [YamlValue] used as a mapping key, or `null` if the key is not a scalar.
+ */
+private val YamlValue.keyText: String?
+    get() = (this as? YamlValue.Scalar)?.textValue
 
 // !Warning! Sets in internal maps must have no intersections.
 private val knownPropertiesDiscriminatedTypes = mapOf(
@@ -197,7 +248,11 @@ private fun inferDependencyTypeFromStringKey(keyText: String) = when (keyText.fi
     '$' -> Catalog
     '.' -> Local
     '/' -> Local
-    else -> Maven
+    else -> when (keyText) {
+        "localSwiftPackage" -> LocalSwiftPackage
+        "swiftPackage" -> SwiftPackage
+        else -> Maven
+    }
 }
 
 private fun SchemaType.VariantType.checkSubType(leaf: SchemaObjectDeclaration): SchemaType.ObjectType {

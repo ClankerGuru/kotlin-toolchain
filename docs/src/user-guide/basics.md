@@ -183,9 +183,9 @@ Here are some example module files for different types of modules:
           type: jvm/app
        ```
        The `jvm/app` product type means that the module produces a [JVM application](product-types/jvm-app.md).
-       Read more about other product types in the [Product types](product-types/index.md) section.
+       Read more about other product types in the [Product types](product-types/overview.md) section.
     2. The `dependencies` section contains the list of dependencies for this module. 
-       Here `io.ktor:ktor-client-core:2.3.0` are the 
+       Here `io.ktor:ktor-client-java:2.3.0` are the 
        [Maven coordinates :fontawesome-solid-external-link:](https://maven.apache.org/pom.html#Maven_Coordinates) of 
        the Ktor client library (with Java engine).
        Read more about dependencies in general in the [Dependencies](dependencies.md) section.
@@ -221,7 +221,7 @@ Here are some example module files for different types of modules:
 
     1. The `kmp/lib` product type means that the module produces a [:jetbrains-kotlin-multiplatform: Kotlin Multiplatform 
        library](product-types/kmp-lib.md).
-       Read more about other product types in the [Product types](product-types/index.md) section.
+       Read more about other product types in the [Product types](product-types/overview.md) section.
     2. The `platforms` list contains the platforms that this module is built for.
     3. The `dependencies` section contains the list of common dependencies for this module. 
        Here `io.ktor:ktor-client-core:2.3.0` are the 
@@ -254,7 +254,7 @@ application (`android/app`), Kotlin Multiplatform library (`kmp/lib`), etc.
 It actually tells us both the target platform and the type of the module at the same time.
 
 All modules generally work the same way, but each product type may add its own set of rules and capabilities.
-Check out the [Product types](product-types/index.md) section and subsections to see details about each of them.
+Check out the [Product types](product-types/overview.md) section and subsections to see details about each of them.
 
 ### Dependencies
 
@@ -272,7 +272,7 @@ All toolchain settings are specified in dedicated groups in the `settings` secti
 ```yaml
 settings:
   kotlin:
-    languageVersion: 1.8
+    languageVersion: 2.3
   android:
     compileSdk: 31
 ```
@@ -284,18 +284,19 @@ interact in multiplatform modules.
 
 ### Path notation
 
-Forward slash `/` is used as a path component separator on every platform. Backslashes `\` are not to be used.
+All configuration files use a forward slash `/` as a path component separator, on every platform.
+Backslashes `\` should not be used, even on Windows.
 
 To refer to a file or directory in the project, use `//`-prefixed paths, for example `//libs/utils` or `//LICENSE.txt`.
-In this notation paths are resolved from the project root directory,
+In this notation, paths are resolved from the project root directory,
 where the `project.yaml` (or the single `module.yaml`) is located. 
 
-This works for module dependencies, module templates, and in other places, where a `path` value is expected, and it is the
-preferred way of working with paths.
+This works for module dependencies, module templates, and in other places, where a `Path` value is expected, 
+and it is the preferred way of working with paths.
 
 Simple relative paths are also supported, for example `./foo.txt`, `resources/picture.jpg` or `../bar.bin`.
 Such paths are resolved against **the directory containing the `.yaml` file where the path is specified**.
 
 !!! note "Tip: Prefer `//` over `../`"
     It's recommended to use `//` path notation over relative `../` paths in most cases.
-    This way moving the `yaml` file will not affect the paths within. 
+    This way, moving the `yaml` file will not affect the paths within. 

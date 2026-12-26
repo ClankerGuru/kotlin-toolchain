@@ -238,8 +238,25 @@ annotation class CustomSchemaDeclaration(
 )
 
 /**
- * Marks the property as deprecated.
+ * Requires the value of this property to be non-blank (not empty, and not just whitespace).
+ *
+ * Only applicable to string properties, that is, properties of type [String], [TraceableString], or a value class
+ * wrapping any of those. Applying it to a property of any other type fails the schema generation.
+ *
+ * Blank values are reported as errors. When using the typed model, such properties are never blank, even when parsed
+ * from invalid files. Invalid values are replaced by with the default value of the property, if it has one.
+ * A property without a default prevents the enclosing object creation entirely.
+ */
+@Target(AnnotationTarget.PROPERTY)
+@Retention(AnnotationRetention.RUNTIME)
+annotation class NotBlank
+
+/**
+ * Marks the property or the enum entry as deprecated.
  * If it's used by the user (has non-default trace), then it's going to be diagnosed.
+ *
+ * A deprecated enum entry can also be hidden from completion and suggestions by marking it as
+ * [outdated][org.jetbrains.amper.frontend.SchemaEnum.outdated].
  */
 @Target(AnnotationTarget.PROPERTY)
 @Retention(AnnotationRetention.RUNTIME)
@@ -249,5 +266,8 @@ annotation class DeprecatedSchema(
      * Must be from [org.jetbrains.amper.frontend.SchemaBundle].
      */
     val messageBundleId: String,
+    /**
+     * Whether the deprecation should be reported as an error instead of a warning.
+     */
     val isError: Boolean = true,
 )

@@ -7,9 +7,11 @@ package org.jetbrains.amper.jar
 import kotlinx.serialization.Serializable
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipEntry.STORED
+import java.util.zip.ZipException
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.PathWalkOption
 import kotlin.io.path.div
@@ -21,17 +23,22 @@ import kotlin.io.path.readAttributes
 import kotlin.io.path.relativeTo
 import kotlin.io.path.walk
 
+internal val FixedFileTime = FileTime.fromMillis(0L)
+
 @Serializable
 data class ZipConfig(
     /**
      * Ensures the files are written to the archive in a consistent order that's independent of the file system or OS,
      * typically by sorting the file paths alphabetically.
-     * This must be enabled in order to get reproducible archives.
+     *
+     * This must be kept enabled in order to get reproducible archives.
      */
     val reproducibleFileOrder: Boolean = true,
     /**
-     * Copies the original file timestamps (creation, last access, last modification) to the zip entries.
-     * This must be disabled in order to get reproducible archives.
+     * Whether to copy the original file timestamps (creation, last access, last modification) to the zip entries.
+     *
+     * When disabled (the default), the file timestamps are set to a fixed value (epoch 0).
+     * This must be kept disabled in order to get reproducible archives.
      */
     val preserveFileTimestamps: Boolean = false,
     /**
@@ -104,6 +111,7 @@ data class ZipInput(
  * Parts of this process can be configured using the given [config].
  *
  * Files and directories are added to the archive in an order that depends on [ZipConfig.reproducibleFileOrder].
+ * Duplicate file entries are not allowed, and fail with a [ZipException].
  */
 fun Path.writeZip(inputs: List<ZipInput>, config: ZipConfig = ZipConfig()) {
     ZipOutputStream(outputStream().buffered()).use { out ->
@@ -122,7 +130,7 @@ internal fun ZipOutputStream.writeZip(inputs: List<ZipInput>, config: ZipConfig)
         .asSequence()
         .flatMap { it.findEntriesToAdd() }
         .sortedIf(config.reproducibleFileOrder)
-        .distinctBy { it.entryName }
+        .distinctDirectories()
         .forEach { spec ->
             writeZipEntry(spec.entryName, spec.inputFile, config)
         }
@@ -149,6 +157,28 @@ private data class ZipEntrySpec(val entryName: String, val inputFile: Path)
 
 private fun Sequence<ZipEntrySpec>.sortedIf(condition: Boolean): Sequence<ZipEntrySpec> =
     if (condition) sortedBy { it.entryName } else this
+
+/**
+ * For each group of duplicate directory entries, return only the first one.
+ * This is harmless because we can put files from any number of sources into the same directory (so long as the files
+ * themselves don't collide).
+ *
+ * This function fails early on duplicate _file_ entries (they would fail anyway in the [ZipOutputStream]).
+ */
+private fun Sequence<ZipEntrySpec>.distinctDirectories(): Collection<ZipEntrySpec> {
+    return groupingBy { it.entryName }
+        .reduce { entryName, spec1, spec2 ->
+            if (entryName.endsWith('/')) {
+                spec1
+            } else {
+                throw ZipException("duplicate entry '$entryName'. " +
+                        "Trying to write both of these files to the same entry:\n" +
+                        "  ${spec1.inputFile}\n" +
+                        "  ${spec2.inputFile}")
+            }
+        }
+        .values
+}
 
 /**
  * Determines if an entry should be stored uncompressed based on the compression strategy.
@@ -178,6 +208,10 @@ private fun ZipOutputStream.writeZipEntry(entryName: String, file: Path, config:
         zipEntry.creationTime = fileAttributes.creationTime()
         zipEntry.lastAccessTime = fileAttributes.lastAccessTime()
         zipEntry.lastModifiedTime = fileAttributes.lastModifiedTime()
+    } else {
+        zipEntry.creationTime = FixedFileTime
+        zipEntry.lastAccessTime = FixedFileTime
+        zipEntry.lastModifiedTime = FixedFileTime
     }
 
     putNextEntry(zipEntry)

@@ -4,13 +4,14 @@
 
 package org.jetbrains.amper.dependency.resolution
 
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
 import io.opentelemetry.api.OpenTelemetry
 import kotlinx.coroutines.test.TestScope
 import org.intellij.lang.annotations.Language
 import org.jetbrains.amper.dependency.resolution.diagnostics.Message
 import org.jetbrains.amper.dependency.resolution.diagnostics.Severity
 import org.jetbrains.amper.dependency.resolution.diagnostics.SimpleDiagnosticDescriptor
-import org.jetbrains.amper.dependency.resolution.diagnostics.SimpleMessage
 import org.jetbrains.amper.dependency.resolution.diagnostics.detailedMessage
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.assertEqualsWithDiff
@@ -20,8 +21,13 @@ import org.jetbrains.amper.test.runTestRespectingDelays
 import org.junit.jupiter.api.TestInfo
 import org.junit.jupiter.api.fail
 import org.opentest4j.AssertionFailedError
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.ByteBuffer
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.*
+import java.util.concurrent.Executors
 import kotlin.contracts.InvocationKind
 import kotlin.contracts.contract
 import kotlin.coroutines.CoroutineContext
@@ -30,7 +36,9 @@ import kotlin.io.path.Path
 import kotlin.io.path.createFile
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
+import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
+import kotlin.io.path.readBytes
 import kotlin.io.path.readText
 import kotlin.io.path.writeLines
 import kotlin.io.path.writeText
@@ -138,6 +146,7 @@ abstract class BaseDRTest {
         filterMessages: List<Message>.() -> List<Message> = { defaultFilterMessages() },
         openTelemetry: OpenTelemetry? = null,
         jdkVersion: JavaVersion? = null,
+        transitive: Boolean = true,
     ): DependencyNodeHolderWithContext {
         val goldenFile = goldenFileOsArchAware("${testInfo.nameToGoldenFile()}.tree.txt")
         return withActualDump(goldenFile) {
@@ -155,6 +164,7 @@ abstract class BaseDRTest {
                 filterMessages,
                 openTelemetry,
                 jdkVersion,
+                transitive,
             )
         }
     }
@@ -253,36 +263,21 @@ abstract class BaseDRTest {
         RootDependencyNodeWithContext(children = map { it.toMavenNode(context) }, templateContext = context)
 
     protected fun assertFiles(
-        files: List<String>, root: DependencyNode,
+        files: List<String>,
+        root: DependencyNode,
         withSources: Boolean = false,
-        checkExistence: Boolean = false,// could be set to true only in case dependency files were downloaded by caller already
-        checkAutoAddedDocumentation: Boolean = true // auto-added documentation files are skipped from check if this flag is false.
     ) {
         root.distinctBfsSequence()
             .filterIsInstance<MavenDependencyNode>()
-            .flatMap { it.dependency.files(withSources) }
-            .mapNotNull { file -> file.path?.let { file to it } }
+            .flatMap {
+                it.dependency.files(withSources) + it.dependency.kmpResourcesFiles
+            }
+            .mapNotNull { file -> file.resolvedPath?.let { file to it } }
             .sortedBy { it.second.name }
             .distinctBy { it.second }
             .toSet()
             .let {
                 assertEqualsWithDiff(files, it.map { file -> file.second.name })
-                if (checkExistence) {
-                    it.forEach {
-                        val file = it.first
-                        val filePath = it.second
-                        check(filePath.exists()
-                                || !checkAutoAddedDocumentation && file.isAutoAddedDocumentation) {
-                            SimpleMessage(
-                                text = "File '$filePath' was returned from dependency resolution, but is missing on disk",
-                                id = "File is missing on disk",
-                                // todo (AB) : Those messages enrich context of the failure, but those are not
-                                // todo (AB) : available in deserialized graph. It might be better to get messages from dependency node instead
-                                childMessages = (file as? DependencyFileImpl)?.diagnosticsReporter?.getMessages().orEmpty(),
-                            ).detailedMessage
-                        }
-                    }
-                }
             }
     }
 
@@ -290,14 +285,12 @@ abstract class BaseDRTest {
         testInfo: TestInfo,
         root: DependencyNode,
         withSources: Boolean = false,
-        checkExistence: Boolean = false,
-        checkAutoAddedDocumentation: Boolean = true,
     ) {
         val fileList = goldenFileOsArchAware("${testInfo.nameToGoldenFile()}.files.txt")
         if (!fileList.exists()) { fileList.createFile() }
         val expected = fileList.readText().trim().lines()
         withActualDump(fileList) {
-            assertFiles(expected, root, withSources, checkExistence, checkAutoAddedDocumentation)
+            assertFiles(expected, root, withSources)
         }
     }
 
@@ -305,32 +298,20 @@ abstract class BaseDRTest {
         testInfo: TestInfo,
         root: DependencyNodeHolderWithContext,
         withSources: Boolean = false,
-        checkAutoAddedDocumentation: Boolean = true,
         verifyMessages: Boolean = false,
         filterMessages: List<Message>.() -> List<Message> = { defaultFilterMessages() }
     ) {
         downloadDependencies(root, withSources, verifyMessages, filterMessages)
-        assertFiles(
-            testInfo,
-            root,
-            withSources,
-            checkExistence = true,
-            checkAutoAddedDocumentation = checkAutoAddedDocumentation
-        )
+        assertFiles(testInfo, root, withSources)
     }
 
     protected suspend fun downloadAndAssertFiles(
-        files: List<String>, root: DependencyNodeHolderWithContext, withSources: Boolean = false, checkAutoAddedDocumentation: Boolean = true,
-        verifyMessages: Boolean = false, filterMessages: List<Message>.() -> List<Message> = { defaultFilterMessages() }
+        files: List<String>, root: DependencyNodeHolderWithContext, withSources: Boolean = false,
+        verifyMessages: Boolean = false,
+        filterMessages: List<Message>.() -> List<Message> = { defaultFilterMessages() }
     ) {
         downloadDependencies(root, withSources, verifyMessages, filterMessages)
-        assertFiles(
-            files,
-            root,
-            withSources,
-            checkExistence = true,
-            checkAutoAddedDocumentation = checkAutoAddedDocumentation
-        )
+        assertFiles(files, root, withSources)
     }
 
     private suspend fun downloadDependencies(
@@ -339,7 +320,7 @@ abstract class BaseDRTest {
         verifyMessages: Boolean,
         filterMessages: List<Message>.() -> List<Message>
     ) {
-        Resolver().downloadDependencies(root, withSources)
+        Resolver().downloadDependencies(root, downloadSources = withSources)
         if (verifyMessages) {
             root.verifyMessages(filterMessages)
         }
@@ -358,6 +339,15 @@ abstract class BaseDRTest {
             MavenRepository("https://cache-redirector.jetbrains.com/maven.pkg.jetbrains.space/public/p/compose/dev")
         internal val REDIRECTOR_JETBRAINS_KPM_PUBLIC =
             MavenRepository("https://cache-redirector.jetbrains.com/packages.jetbrains.team/maven/p/kpm/public")
+
+        /**
+         * A local copy of the IntelliJ snapshots repository ([REDIRECTOR_INTELLIJ_SNAPSHOTS]) with the published pom of
+         *  `com.jetbrains.intellij.platform:core-impl`.
+         *
+         * Like the original repository, the copy doesn't have maven-metadata.xml.
+         * (the original repository removes old SNAPSHOT versions, so the tests use the copy that never go away).
+         */
+        internal val INTELLIJ_SNAPSHOTS_LOCAL_COPY: Path = Path("testData/intellijSnapshots")
 
         internal val MAVEN_LOCAL = MavenLocal
 
@@ -406,9 +396,11 @@ abstract class BaseDRTest {
 
         internal inline fun <reified MessageT : Message> assertTheOnlyNonInfoMessage(
             root: DependencyNode,
-            severity: Severity
+            severity: Severity,
+            transitively: Boolean = false
         ): MessageT {
-            val messages = root.children.single().messages.defaultFilterMessages()
+            val nodes = if (transitively) root.distinctBfsSequence() else sequenceOf(root)
+            val messages = nodes.flatMap{ node -> node.children.flatMap { it.messages.defaultFilterMessages() } }
             val message = messages.singleOrNull()
             assertNotNull(message, "A single error message is expected, but found: ${messages.toSet()}")
             assertEquals(
@@ -424,7 +416,7 @@ abstract class BaseDRTest {
             diagnostic: SimpleDiagnosticDescriptor,
             severity: Severity = diagnostic.defaultSeverity,
             transitively: Boolean = false
-        ) {
+        ): Message {
             val nodes = if (transitively) root.distinctBfsSequence() else sequenceOf(root)
             val messages = nodes.flatMap{ node -> node.children.flatMap { it.messages.defaultFilterMessages() } }
             val message = messages.singleOrNull()
@@ -439,6 +431,7 @@ abstract class BaseDRTest {
                 message.severity,
                 "Unexpected severity of the error message"
             )
+            return message
         }
     }
 
@@ -460,5 +453,72 @@ abstract class BaseDRTest {
     private fun StringBuilder.ensureEndsWith(suffix: String = "/"): StringBuilder {
         if (!endsWith(suffix)) append(suffix)
         return this
+    }
+
+    protected fun ByteArray.sha1(): String =
+        MessageDigest.getInstance("SHA-1").digest(this).joinToString("") { "%02x".format(it) }
+
+    /**
+     * Runs [block] against a repository served by a local HTTP server, which answers every request with [handler].
+     */
+    protected suspend fun <T> withRepository(
+        handler: (HttpExchange) -> Unit,
+        block: suspend (MavenRepository) -> T,
+    ): T {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 10)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/") { exchange ->
+            try {
+                handler(exchange)
+            } finally {
+                exchange.close()
+            }
+        }
+        server.start()
+        try {
+            return block(MavenRepository("http://127.0.0.1:${server.address.port}"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    /**
+     * Returns a [withRepository] handler that serves the files of given [root] directory,
+     * which should have valid Maven repository layout.
+     *
+     * jars from repositories are not served (since it is not a god idea to store those in git),
+     * instead a stub jar for each pom found in the repo is served (together with its SHA-1 checksum),
+     * so [root] doesn't need jar or checksum files to be used in case returning ANY jar is OK for a test purposes.
+     */
+    protected fun serveRepositoryCopy(root: Path): (HttpExchange) -> Unit = { exchange ->
+        val content = root.repositoryFileContent(exchange.requestURI.path.removePrefix("/"))
+        when {
+            content == null -> exchange.sendResponseHeaders(404, -1)
+            exchange.requestMethod == "HEAD" -> exchange.sendResponseHeaders(200, -1)
+            else -> {
+                exchange.sendResponseHeaders(200, content.size.toLong())
+                exchange.responseBody.write(content)
+            }
+        }
+    }
+
+    private fun Path.repositoryFileContent(relativePath: String): ByteArray? {
+        val file = resolve(relativePath)
+        if (file.isRegularFile()) return file.readBytes()
+        if (relativePath.endsWith(".sha1")) {
+            return repositoryFileContent(relativePath.removeSuffix(".sha1"))?.sha1()?.toByteArray()
+        }
+        if (relativePath.endsWith(".jar") && resolve(relativePath.removeSuffix(".jar") + ".pom").isRegularFile()) {
+            return "stub jar".toByteArray()
+        }
+        return null
+    }
+
+    protected fun computeHash(algorithm: String, data: ByteArray): Hasher {
+        val hashArgorithm = hashAlgorithms.singleOrNull { it.name == algorithm }
+            ?: error("hash algorithms sha1 is not available")
+        return Hasher(hashArgorithm).also {
+            it.writer.write(ByteBuffer.wrap(data))
+        }
     }
 }

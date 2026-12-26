@@ -7,6 +7,7 @@ apply:
   - //sources/used-in-gradle.module-template.yaml
   - //sources/used-in-idea.module-template.yaml
   - //sources/used-in-jic.module-template.yaml
+  - //sources/used-in-kotlin-notebook.module-template.yaml
 
 settings:
   kotlin:
@@ -14,5 +15,4 @@ settings:
     # catalog entry that respects the serialization version from the settings.
     serialization: enabled
   jvm:
-    # Used in IDEA (max 21), in JIC (max 16), and Gradle (max 17), so we take the lowest version 16
-    release: 16
+    release: 11

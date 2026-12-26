@@ -7,7 +7,6 @@
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.jetbrains.amper.buildinfo.AmperBuild
-import org.jetbrains.amper.plugins.Classpath
 import org.jetbrains.amper.plugins.Input
 import org.jetbrains.amper.plugins.Output
 import org.jetbrains.amper.plugins.TaskAction
@@ -17,51 +16,27 @@ import java.nio.file.Path
 import java.util.zip.GZIPOutputStream
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createParentDirectories
-import kotlin.io.path.createTempDirectory
-import kotlin.io.path.deleteRecursively
-import kotlin.io.path.div
-import kotlin.io.path.extension
 import kotlin.io.path.inputStream
-import kotlin.io.path.name
-import kotlin.io.path.nameWithoutExtension
+import kotlin.io.path.isRegularFile
 import kotlin.io.path.outputStream
 import kotlin.io.path.pathString
-import kotlin.io.path.readBytes
 import kotlin.io.path.relativeTo
 import kotlin.io.path.walk
 
 @TaskAction
 fun buildDist(
     @Output distribution: Distribution,
-    @Input cliRuntimeClasspath: Classpath,
-    @Input extraClasspaths: Map<String, Classpath>,
-    @Input extraFilteredClasspaths: Map<String, FilteredClasspath>,
-    @Input thirdPartyStagingDir: Path,
+    @Input unpackedDistDir: Path,
 ) {
-    val cliTgz = distribution.cliTgz.createParentDirectories()
+    val cliTgzPath = distribution.cliTgz.createParentDirectories()
 
-    val stagingDir = createTempDirectory()
-    try {
-        AmperWrappers.generateLaunchers(stagingDir / "bin")
-
-        println("Writing CLI distribution to $cliTgz")
-        cliTgz.writeDistTarGz(
-            cliRuntimeClasspath = cliRuntimeClasspath.resolvedFiles,
-            extraClasspaths = extraClasspaths.mapValues { [_, classpath] -> classpath.resolvedFiles } +
-                    extraFilteredClasspaths.mapValues { [_, classpath] -> classpath.resolvedFiles },
-            mergeFrom = listOf(
-                stagingDir,
-                thirdPartyStagingDir,
-            ),
-        )
-    } finally {
-        stagingDir.deleteRecursively()
-    }
+    println("Writing CLI distribution to $cliTgzPath")
+    unpackedDistDir.tarGzTo(cliTgzPath)
 
     val wrappers = AmperWrappers.generate(
         targetDir = distribution.wrappersDir.createDirectories(),
         amperVersion = AmperBuild.mavenVersion,
-        amperDistTgzSha256 = cliTgz.readBytes().sha256String(),
+        amperDistTgzSha256 = cliTgzPath.sha256String(),
     )
 
     AmperWrappers.generateInstallers(
@@ -71,51 +46,17 @@ fun buildDist(
     )
 }
 
-private fun Path.writeDistTarGz(
-    cliRuntimeClasspath: List<Path>,
-    extraClasspaths: Map<String, List<Path>>,
-    mergeFrom: List<Path>,
-) {
-    TarArchiveOutputStream(GZIPOutputStream(outputStream().buffered())).use { tarStream ->
-        tarStream.writeFile(contents = argFileContents(), pathInTar = "kotlin-cli.args")
-        tarStream.writeDir(cliRuntimeClasspath, targetDirName = "lib")
-        extraClasspaths.forEach { [name, paths] ->
-            tarStream.writeDir(paths, targetDirName = name)
+private fun Path.tarGzTo(archivePath: Path) {
+    TarArchiveOutputStream(GZIPOutputStream(archivePath.outputStream().buffered())).use { tarStream ->
+        walk().filter { it.isRegularFile() }.forEach { file ->
+            tarStream.writeFile(file, file.relativeTo(this).pathString)
         }
-        mergeFrom.forEach { stagingDir ->
-            stagingDir.walk().forEach { file ->
-                val pathInTar = file.relativeTo(stagingDir).pathString
-                tarStream.writeFile(file, pathInTar)
-            }
-        }
-    }
-}
-
-private fun TarArchiveOutputStream.writeDir(files: List<Path>, targetDirName: String) {
-    // some jars have the exact same filename even though they don't come from the same artifact
-    val alreadySeenFilenames = mutableSetOf<String>()
-    files.sortedBy { it.name }.forEach { path ->
-        val alreadyExists = !alreadySeenFilenames.add(path.name)
-        val filename = if (alreadyExists) {
-            "${path.nameWithoutExtension}-${path.pathString.sha256String().take(8)}.${path.extension}"
-        } else {
-            path.name
-        }
-        writeFile(path, "$targetDirName/$filename")
-    }
+    } 
 }
 
 private fun TarArchiveOutputStream.writeFile(file: Path, pathInTar: String) {
     val entry = TarArchiveEntry(file, pathInTar)
     putArchiveEntry(entry)
     file.inputStream().use { input -> input.copyTo(this) }
-    closeArchiveEntry()
-}
-
-private fun TarArchiveOutputStream.writeFile(contents: String, pathInTar: String) {
-    val bytes = contents.encodeToByteArray()
-    val entry = TarArchiveEntry(pathInTar).also { it.size = bytes.size.toLong() }
-    putArchiveEntry(entry)
-    write(bytes)
     closeArchiveEntry()
 }

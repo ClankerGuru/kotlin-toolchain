@@ -10,14 +10,17 @@ import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.enum
+import org.jetbrains.amper.cli.UserReadableError
 import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.options.UserJvmArgsOption
 import org.jetbrains.amper.cli.options.buildTypeOption
 import org.jetbrains.amper.cli.options.leafPlatformOption
+import org.jetbrains.amper.cli.options.moduleOption
 import org.jetbrains.amper.cli.options.userJvmArgsOption
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.cli.withBackend
 import org.jetbrains.amper.engine.TaskExecutor
+import org.jetbrains.amper.events.sink.DomainEventFlatteningSink
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.tasks.AllRunSettings
 import org.jetbrains.amper.tasks.TestResultsFormat
@@ -32,7 +35,7 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
 
     // Note: we can't use patterns for test methods because JUnit Console Launcher only supports literals for this
     private val includeTestFilters by option("--include-test",
-        metavar = "TEST_FQN",
+        metavar = "<test_fqn>",
         help = """
             Only run the given test. The option can be repeated to run multiple specific tests.
             
@@ -49,10 +52,10 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
         .multiple()
 
     private val includeClassFilters by option("--include-classes",
-        metavar = "PATTERN",
+        metavar = "<pattern>",
         help = """
             Only run tests classes or suites matching the given pattern.
-            The option can be repeated to include test classes matching any pattern (OR semantics).
+            The option can be repeated to include test classes matching any of the patterns (OR semantics).
             
             The pattern should be the fully qualified name of a test class or top-level test suite function,
             optionally containing `*` or `?` wildcards to match multiple or a single character, respectively.
@@ -67,7 +70,7 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
         .multiple()
 
     private val excludeClassFilters by option("--exclude-classes",
-        metavar = "PATTERN",
+        metavar = "<pattern>",
         help = """
             Do not run test classes or suites matching the given pattern.
             The option can be repeated to exclude test classes matching any pattern.
@@ -84,6 +87,51 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
         .convert { TestFilter.includeOrExcludeSuite(pattern = it, mode = FilterMode.Exclude) }
         .multiple()
 
+    private val includeTagFilters by option("--include-tag",
+        metavar = "<tag_expression>",
+        help = """
+            Only run tests matching the given tag expression.
+            The option can be repeated to include tests matching any of the expressions (OR semantics).
+
+            The value can be a single tag name, or a boolean expression combining tag names with the `!`, `&`, and `|`
+            operators (with parentheses for grouping). Example: `slow & !flaky`. The special `any()` and `none()` 
+            expressions are also supported, and respectively match tests that have any tag and tests that have no tags.
+            Don't forget to quote your arguments according to the rules of your shell.
+
+            If the `--exclude-tag` option is also provided, tests are run if they match any of the include expressions
+            AND don't match any of the exclude expressions.
+
+            Only JVM and Android tests can be tagged. Non-JVM tests are therefore all considered untagged: they are run
+            if untagged tests match the given expressions, and skipped otherwise.
+            
+            To tag a JVM test, use the `org.junit.jupiter.api.Tag` annotation with one or more tag names.
+        """.trimIndent(),
+    )
+        .convert { TestFilter.includeOrExcludeTag(tagExpression = it, mode = FilterMode.Include) }
+        .multiple()
+
+    private val excludeTagFilters by option("--exclude-tag",
+        metavar = "<tag_expression>",
+        help = """
+            Do not run tests matching the given tag expression.
+            The option can be repeated to exclude tests matching any of the expressions.
+
+            The value can be a single tag name, or a boolean expression combining tag names with the `!`, `&`, and `|`
+            operators (with parentheses for grouping). Example: `slow & !flaky`. The special `any()` and `none()` 
+            expressions are also supported, and respectively match tests that have any tag and tests that have no tags.
+
+            If the `--include-tag` option is also provided, tests are run if they match any of the include expressions
+            AND don't match any of the exclude expressions.
+
+            Only JVM and Android tests can be tagged. Non-JVM tests are therefore all considered untagged: they are
+            skipped if untagged tests match the given expressions, and run otherwise.
+            
+            To tag a JVM test, use the `org.junit.jupiter.api.Tag` annotation with one or more tag names.
+        """.trimIndent(),
+    )
+        .convert { TestFilter.includeOrExcludeTag(tagExpression = it, mode = FilterMode.Exclude) }
+        .multiple()
+
     private val jvmArgs by userJvmArgsOption(
         help = """
             The JVM arguments to pass to the JVM running the tests, separated by spaces.
@@ -94,14 +142,12 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
         """.trimIndent()
     )
 
-    private val includeModules by option("-m", "--include-module",
-        metavar = "MODULE",
+    private val includeModules by moduleOption("-m", "--include-module",
         help = "Only run tests from the given module. The option can be repeated to run tests from several modules."
     ).multiple()
 
-    private val excludeModules by option(
+    private val excludeModules by moduleOption(
         "--exclude-module",
-        metavar = "MODULE",
         help = """
             Do not run tests from the given module. The option can be repeated to exclude several modules.
             
@@ -112,7 +158,6 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
 
     private val format by option(
         "--format",
-        metavar = "FORMAT",
         help = """
             The format to use for test results:
             - `pretty` is a human-readable format for local CLI runs
@@ -128,11 +173,19 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
     override fun help(context: Context): String = "Run tests in the project"
 
     override suspend fun run(cliContext: ProjectCliContext, model: Model) {
-        val allTestFilters = includeTestFilters + includeClassFilters + excludeClassFilters
+        val allTestFilters = buildList {
+            addAll(includeTestFilters)
+            addAll(includeClassFilters)
+            addAll(excludeClassFilters)
+            addAll(includeTagFilters)
+            addAll(excludeTagFilters)
+        }
+        val discoveryTracker = TestDiscoveryTracker()
         withBackend(
             cliContext = cliContext,
             model = model,
             taskExecutionMode = TaskExecutor.Mode.GREEDY, // try to execute as many tests as possible
+            globalEventSink = DomainEventFlatteningSink(discoveryTracker),
             runSettings = AllRunSettings(
                 userJvmArgs = jvmArgs,
                 testFilters = allTestFilters,
@@ -152,6 +205,57 @@ internal class TestCommand : AmperModelAwareCommand(name = "test") {
                 excludeModules = excludeModules.toSet(),
                 buildType = variant,
             )
+
+            if (!discoveryTracker.testsDiscovered) {
+                throw UserReadableError(
+                    message = noTestsDiscoveredMessage(allTestFilters),
+                    exitCode = 1,
+                    isMarkdown = true,
+                )
+            }
         }
+    }
+
+    private fun noTestsDiscoveredMessage(testFilters: List<TestFilter>): String = buildString {
+        val filterLines = buildList {
+            addAll(testFilters.map { it.toUserReadableString() })
+            if (platforms.isNotEmpty()) {
+                add("Only platforms: ${platforms.joinToString { "`${it.pretty}`" }}")
+            }
+            if (includeModules.isNotEmpty()) {
+                add("From modules: ${includeModules.joinToString { "`$it`" }}")
+            }
+            if (excludeModules.isNotEmpty()) {
+                add("Excluding modules: ${excludeModules.joinToString { "`$it`" }}")
+            }
+            variant?.let { add("Only the `${it.value}` variant") }
+        }
+
+        if (filterLines.isNotEmpty()) {
+            appendLine("No tests were discovered.")
+            appendLine()
+            appendLine("The following filters were applied:")
+            append(filterLines.joinToString("\n") { "- $it" })
+        } else {
+            append("No tests were discovered in the project.")
+        }
+    }
+}
+
+private fun TestFilter.toUserReadableString(): String = when (this) {
+    is TestFilter.SpecificTestInclude -> buildString {
+        append("Test `$testName`")
+        if (paramTypes != null) append(" with parameter types (${paramTypes.joinToString(", ") { "`$it`" }})")
+        append(" in ")
+        append(if (nestedClassName != null) "nested class `$nestedClassName` of `$suiteFqn`" else "`$suiteFqn`")
+    }
+    is TestFilter.SpecificSuiteInclude -> "Tests in the class or suite `$fullyQualifiedName`"
+    is TestFilter.SuitePattern -> when (mode) {
+        FilterMode.Include -> "Tests in classes or suites matching `$pattern`"
+        FilterMode.Exclude -> "Tests in classes or suites not matching `$pattern`"
+    }
+    is TestFilter.TagExpression -> when (mode) {
+        FilterMode.Include -> "Tests which tags match `$expression`"
+        FilterMode.Exclude -> "Tests which tags don't match `$expression`"
     }
 }

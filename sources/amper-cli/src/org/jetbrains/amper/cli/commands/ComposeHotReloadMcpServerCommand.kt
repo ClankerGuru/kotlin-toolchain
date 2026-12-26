@@ -11,7 +11,7 @@ import org.jetbrains.amper.cli.options.ProjectLayoutOptions
 import org.jetbrains.amper.cli.project.preparePluginsAndReadModel
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.frontend.getComposeHotReloadVersion
-import org.jetbrains.amper.jvm.getDefaultJdk
+import org.jetbrains.amper.jvm.getDefaultJdkInCommand
 import org.jetbrains.amper.processes.ProcessInput
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runProcess
@@ -66,9 +66,7 @@ internal class ComposeHotReloadMcpServerCommand : AmperProjectAwareCommand(name 
                     "Minimal version with MCP support is '$MinimalHotReloadVersionWithMcpSupport'")
         }
 
-        val jdk = context(cliContext.problemReporter) {
-            cliContext.jdkProvider.getDefaultJdk()
-        }
+        val jdk = getDefaultJdkInCommand(cliContext)
 
         val downloader = ToolingArtifactsDownloader(
             userCacheRoot = cliContext.userCacheRoot,
@@ -95,8 +93,11 @@ internal class ComposeHotReloadMcpServerCommand : AmperProjectAwareCommand(name 
                 }
             )
         }
-        if (result.exitCode != 0) {
-            userReadableError("MCP server exited with code ${result.exitCode}", exitCode = result.exitCode)
+        if (result.exitCode.value != 0) {
+            userReadableError(
+                message = "MCP server exited with code ${result.exitCode}",
+                exitCode = result.exitCode.value,
+            )
         }
     }
 }

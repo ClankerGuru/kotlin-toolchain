@@ -8,17 +8,19 @@ import org.jetbrains.amper.frontend.EnumMap
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.SchemaEnum
 import org.jetbrains.amper.frontend.api.CanBeReferenced
-import org.jetbrains.amper.frontend.api.HiddenFromCompletion
+import org.jetbrains.amper.frontend.api.DeprecatedSchema
+import org.jetbrains.amper.frontend.api.EnumValueFilter
 import org.jetbrains.amper.frontend.api.Misnomers
 import org.jetbrains.amper.frontend.api.ModifierAware
+import org.jetbrains.amper.frontend.api.NotBlank
 import org.jetbrains.amper.frontend.api.PlatformAgnostic
 import org.jetbrains.amper.frontend.api.ProductTypeSpecific
 import org.jetbrains.amper.frontend.api.SchemaDoc
 import org.jetbrains.amper.frontend.api.SchemaNode
 import org.jetbrains.amper.frontend.api.Shorthand
-import org.jetbrains.amper.frontend.api.TraceableEnum
 import org.jetbrains.amper.frontend.api.TraceablePath
 import org.jetbrains.amper.frontend.api.TraceableString
+import org.jetbrains.amper.frontend.api.TraceableValue
 import org.jetbrains.amper.frontend.plugins.PluginDeclarationSchema
 import org.jetbrains.amper.frontend.userGuideUrl
 import java.nio.file.Path
@@ -53,12 +55,8 @@ abstract class Base : FragmentBase() {
     @SchemaDoc("Maven plugin mojos (from Maven plugins registered in `project.yaml`) can be enabled and configured here")
     val mavenPlugins: MavenPluginSettings by nested()
 
-    @HiddenFromCompletion
-    @SchemaDoc("Tasks settings. Experimental and will be replaced")
-    val tasks by nullableValue<Map<String, TaskSettings>>()
-
     @SchemaDoc("File layout of the module. [Read more]($userGuideUrl/advanced/maven-like-layout)")
-    val layout by value(AmperLayout.AMPER)
+    val layout by value(AmperLayout.DEFAULT)
 }
 
 class Template : Base()
@@ -79,7 +77,7 @@ class Module : Base() {
 
     @SchemaDoc("Defines names for custom groups of platforms. This is useful to share code between platforms if the " +
             "group doesn't already exist in the default hierarchy. [Read more]($userGuideUrl/multiplatform/#aliases)")
-    val aliases by nullableValue<Map<TraceableString, List<TraceableEnum<Platform>>>>()
+    val aliases by nullableValue<Map<TraceableString, List<TraceableValue<Platform>>>>()
 
     @ProductTypeSpecific(ProductType.JVM_AMPER_PLUGIN)
     val pluginInfo by nullableValue<PluginDeclarationSchema>()
@@ -89,9 +87,11 @@ class Repository : SchemaNode() {
     @CanBeReferenced  // by id
     @Shorthand
     @SchemaDoc("The url of the repository")
+    @NotBlank
     val url by value<String>()
 
     @SchemaDoc("The ID of the repository, used to reference it. Defaults to the repository url")
+    @NotBlank
     val id by referenceValue(::url)
 
     @SchemaDoc("Credentials to connect to this repository")
@@ -109,9 +109,11 @@ class Repository : SchemaNode() {
         val file by value<Path>()
 
         @SchemaDoc("A key in the file that holds the username")
+        @NotBlank
         val usernameKey by value<String>()
 
         @SchemaDoc("A key in the file that holds the password")
+        @NotBlank
         val passwordKey by value<String>()
     }
 
@@ -120,22 +122,23 @@ class Repository : SchemaNode() {
     }
 }
 
-class TaskSettings: SchemaNode() {
-    @SchemaDoc("Adds to task dependencies")
-    val dependsOn by nullableValue<List<TraceableString>>()
-}
 
 @SchemaDoc("File layout of the module. [Read more]($userGuideUrl/advanced/maven-like-layout)")
+@EnumValueFilter("outdated", isNegated = true)
 enum class AmperLayout(
     override val schemaValue: String,
     override val outdated: Boolean = false
 ) : SchemaEnum {
 
+    @SchemaDoc("The [default Kotlin project file layout]($userGuideUrl/basics/#project-layout) is used")
+    DEFAULT("default"),
+
     @SchemaDoc("Maven like layout. [Read more]($userGuideUrl/advanced/maven-like-layout)")
     MAVEN_LIKE("maven-like"),
 
+    @DeprecatedSchema("obsolete.module.layout.amper", isError = true)
     @SchemaDoc("The [default Kotlin project file layout]($userGuideUrl/basics/#project-layout) is used")
-    AMPER("amper"),;
+    AMPER("amper", outdated = true),;
 
     companion object : EnumMap<AmperLayout, String>(AmperLayout::values, AmperLayout::schemaValue)
 }

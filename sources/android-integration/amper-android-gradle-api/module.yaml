@@ -7,11 +7,8 @@ apply:
   - //sources/used-in-gradle.module-template.yaml
 
 dependencies:
-  - //sources/frontend-api
   - //sources/libraries/serialization-extended
 
 settings:
   kotlin:
     serialization: enabled
-  publishing:
-    enabled: true

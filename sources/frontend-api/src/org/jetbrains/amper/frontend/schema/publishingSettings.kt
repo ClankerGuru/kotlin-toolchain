@@ -4,10 +4,12 @@
 
 package org.jetbrains.amper.frontend.schema
 
+import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.SchemaEnum
 import org.jetbrains.amper.frontend.api.DeprecatedSchema
 import org.jetbrains.amper.frontend.api.KnownStringValues
 import org.jetbrains.amper.frontend.api.Misnomers
+import org.jetbrains.amper.frontend.api.NotBlank
 import org.jetbrains.amper.frontend.api.SchemaDoc
 import org.jetbrains.amper.frontend.api.SchemaNode
 import org.jetbrains.amper.frontend.api.Shorthand
@@ -22,15 +24,23 @@ class PublishingSettings : SchemaNode() {
     val enabled by value(default = false)
 
     @SchemaDoc("Group ID of the published Maven artifact")
+    @NotBlank
     val group by nullableValue<String>()
 
     @SchemaDoc("Version of the published Maven artifact")
+    @NotBlank
     val version by nullableValue<String>()
 
+    /**
+     * NB: in cases where the non-null artifactId is expected, use [effectiveArtifactId].
+     */
     @Misnomers("name")
-    @SchemaDoc("Base artifact ID of the published Maven artifacts (for multiplatform libraries, a suffix may be " +
-            "appended to distinguish artifacts from different platforms)")
+    @SchemaDoc(
+        "Base artifact ID of the published Maven artifacts (for multiplatform libraries, a suffix may be " +
+                "appended to distinguish artifacts from different platforms)"
+    )
     @Suppress("DEPRECATION_ERROR") // it's the only allowed usage for the transition
+    @NotBlank
     val artifactId by referenceValue(::name)
 
     @SchemaDoc("Obsolete, use 'artifactId' instead.")
@@ -41,13 +51,18 @@ class PublishingSettings : SchemaNode() {
     @SchemaDoc("Custom metadata to configure in the published `pom.xml` file.")
     val pom by nested<PomSettings>()
 
-    @SchemaDoc("If set to true, artifacts published to Maven repositories are signed with a private PGP signing key," +
-            "and these signatures are published as extra artifacts." +
-            "\n\n" +
-            "The private PGP signing key must be specified via the `KOTLIN_TOOLCHAIN_SIGNING_KEY` environment variable in the " +
-            "ASCII-armored format.\n" +
-            "If the key is encrypted, its passphrase must be specified via the `KOTLIN_TOOLCHAIN_SIGNING_KEY_PASSPHRASE` " +
-            "environment variable.")
+    @SchemaDoc(
+        "If set to true, artifacts published to Maven repositories (except Maven Local) are signed with a private " +
+                "PGP signing key, " +
+                "and these signatures are published as extra artifacts." +
+                "\n\n" +
+                "The private PGP signing key must be specified via the `KOTLIN_TOOLCHAIN_SIGNING_KEY` environment variable in the " +
+                "ASCII-armored format.\n" +
+                "If the key is encrypted, its passphrase must be specified via the `KOTLIN_TOOLCHAIN_SIGNING_KEY_PASSPHRASE` " +
+                "environment variable.\n" +
+                "If the key contains multiple signing subkeys, the one to sign with must be specified via the " +
+                "`KOTLIN_TOOLCHAIN_SIGNING_KEY_ID` environment variable."
+    )
     val signArtifacts by value(default = false)
 
     @SchemaDoc("If set to true, JARs with sources for each platform are published as extra artifacts.")
@@ -71,6 +86,9 @@ class MavenCentralSettings : SchemaNode() {
 
     @SchemaDoc("Configures whether the publication should be fully automated, or pause for manual verification.")
     val publishingMode: PublishingMode by value(default = PublishingMode.Manual)
+
+    @SchemaDoc("If set to true, notification is sent to klibs.io automatically after successfully publishing artifacts.")
+    val notifyKlibsIo: Boolean by value(default = false)
 }
 
 enum class Checksum(
@@ -97,9 +115,10 @@ enum class PublishingMode(override val schemaValue: String) : SchemaEnum {
     @SchemaDoc(
         "After validation of the uploaded deployment bundle (containing the artifacts), the publication process " +
                 "pauses and awaits a manual user trigger. " +
-            "The user then has to publish the deployment from the Central Portal UI, or via a separate API call.",
+                "The user then has to publish the deployment from the Central Portal UI, or via a separate API call.",
     )
     Manual("manual"),
+
     @SchemaDoc(
         "After validation of the uploaded deployment bundle (containing the artifacts), the publication process " +
                 "automatically continues and publishes the deployment to Maven Central without manual intervention.",
@@ -110,6 +129,7 @@ enum class PublishingMode(override val schemaValue: String) : SchemaEnum {
 class PomSettings : SchemaNode() {
 
     @SchemaDoc("A user-readable name for this module. Defaults to the Kotlin module name.")
+    @NotBlank
     val name by nullableValue<String>()
 
     @SchemaDoc("A description for this module. Defaults to the Kotlin module description.")
@@ -119,6 +139,7 @@ class PomSettings : SchemaNode() {
         "The URL to the module's homepage in the POM metadata. Required for Maven Central publication.\n\n" +
                 "Note: this is usually the same for the whole project, thus configured in a common template."
     )
+    @NotBlank
     val url by nullableValue<String>()
 
     @SchemaDoc(
@@ -159,6 +180,7 @@ class LicenseInfo : SchemaNode() {
         "Eclipse Public License 2.0",
         "The Unlicense",
     )
+    @NotBlank
     val name by value<String>()
 
     @SchemaDoc(
@@ -176,6 +198,7 @@ class LicenseInfo : SchemaNode() {
         "https://www.eclipse.org/legal/epl-2.0/",
         "https://unlicense.org/",
     )
+    @NotBlank
     val url by value<String>()
 }
 
@@ -201,6 +224,7 @@ class ScmInfo : SchemaNode() {
                 "Required for Maven Central publication.\n\n" +
                 "Example: `https://github.com/spring-projects/spring-boot.git`"
     )
+    @NotBlank
     val url by nullableValue<String>()
 
     @SchemaDoc(
@@ -230,6 +254,7 @@ class DeveloperInfo : SchemaNode() {
 
     @Shorthand // this is the only requirement for Maven Central, so it's worth it as a shorthand
     @SchemaDoc("The full name of this developer. Required for Maven Central publication.")
+    @NotBlank
     val name by value<String>()
 
     @SchemaDoc("The URL to this developer's website.")
@@ -244,3 +269,10 @@ class DeveloperInfo : SchemaNode() {
     @SchemaDoc("The URL to the website of this developer's organization.")
     val organizationUrl by nullableValue<String>()
 }
+
+/**
+ * The artifact ID to use for publishing this module.
+ */
+// TODO remove when/if we can reference properties from other parts of the objects
+fun PublishingSettings.effectiveArtifactId(module: AmperModule): String =
+    artifactId ?: module.userReadableName

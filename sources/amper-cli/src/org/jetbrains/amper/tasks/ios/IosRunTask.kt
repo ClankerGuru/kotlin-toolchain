@@ -4,72 +4,74 @@
 
 package org.jetbrains.amper.tasks.ios
 
+import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.userReadableError
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
 import org.jetbrains.amper.engine.RunTask
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
-import org.jetbrains.amper.engine.requireSingleDependency
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.processes.output.ProcessOutputListener
-import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.MobileRunSettings
-import org.jetbrains.amper.tasks.TaskOutputRoot
-import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.util.BuildType
-import java.nio.file.Path
-import kotlin.io.path.Path
-import kotlin.io.path.absolutePathString
-import kotlin.io.path.createDirectories
 
-class IosRunTask(
-    override val taskName: TaskName,
+class IosRunTask internal constructor(
+    override val taskName: Name,
     override val platform: Platform,
     override val buildType: BuildType,
     override val module: AmperModule,
-    private val runSettings: MobileRunSettings,
-    private val taskOutputPath: TaskOutputRoot,
     private val processRunner: ProcessRunner,
-) : RunTask {
+    private val terminal: Terminal,
+    private val runSettings: MobileRunSettings,
+    private val preparedRunDependency: TaskDependency<IosPrepareDeviceForRunTask.Result>,
+    private val xcodeEnvironmentDependency: TaskDependency<XcodeEnvironmentTask.Result>,
+) : RunTask<EmptyTaskResult> {
+
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        taskOutputPath.path.createDirectories()
-        val builtApp = dependenciesResult.requireSingleDependency<IosBuildTask.Result>()
-        if (platform.isIosSimulator) {
-            val simulatorDevice = selectSimulatorDevice()
-            processRunner.bootAndWaitSimulator(simulatorDevice, forceShowWindow = true)
-            processRunner.installAppOnDevice(simulatorDevice.deviceId, builtApp.appPath)
-            processRunner.launchAppOnDevice(simulatorDevice.deviceId, builtApp.bundleId)
+    override suspend fun run(): EmptyTaskResult = context(
+        xcodeEnvironmentDependency.result.environment,
+    ) {
+        val preparedRun = preparedRunDependency.result
+        val waitForDebugger = runSettings.waitForDebugger
+        terminal.println(terminal.theme.success(
+            if (waitForDebugger) "Starting the app, it will wait for a debugger to attach" else "Starting the app"
+        ))
+        val pid = if (platform.isIosSimulator) {
+            processRunner.launchAppOnDevice(preparedRun.readyDeviceId, preparedRun.bundleId, waitForDebugger)
         } else {
-            // Physical device
-            if (!checkAppIsSigned(builtApp.appPath)) {
-                userReadableError("Running an unsigned app on a physical device (${platform.pretty}) is not possible. " +
-                        "Please select a development team in the Xcode project editor (Signing & Capabilities) " +
-                        "or use a simulator platform instead.")
+            processRunner.launchAppOnPhysicalDevice(preparedRun.readyDeviceId, preparedRun.bundleId, startStopped = waitForDebugger)
+        }
+        // TODO: Provide the output for tooling in a more robust way
+        terminal.println(
+            "Launch info: deviceId=${preparedRun.readyDeviceId.value} bundleId=${preparedRun.bundleId} " +
+                    "pid=${pid ?: "unknown"} suspended=$waitForDebugger"
+        )
+        // At the moment this behavior is unique to the debugging lifecycle
+        // (as IDE needs the parent process to stay alive until the debug session ends).
+        // However, there are plans to unify the `run` behavior to keep the application lifetime as a child of
+        // the Kotlin Toolchain command lifetime to display logs: KTC-4445
+        if (waitForDebugger) {
+            if (pid == null) {
+                terminal.println(terminal.theme.warning("Could not determine the app PID, not waiting for the debug session to end"))
+            } else {
+                terminal.println("Waiting for the app to exit (press Ctrl+C to stop waiting)")
+                if (platform.isIosSimulator) {
+                    waitForSimulatorAppExit(pid)
+                } else {
+                    processRunner.waitForPhysicalDeviceAppExit(preparedRun.readyDeviceId, pid)
+                }
+                terminal.println("The app has exited")
             }
-            val deviceId = runSettings.deviceId
-                ?: userReadableError("To run on a physical iOS device, the -d/--device-id argument must be specified.\n" +
-                        "Use `xcrun devicectl list devices` command to see what devices are available.")
-            processRunner.installAppOnPhysicalDevice(deviceId, builtApp.appPath)
-            processRunner.launchAppOnPhysicalDevice(deviceId, builtApp.bundleId)
         }
         return EmptyTaskResult
     }
 
-    private suspend fun selectSimulatorDevice(): Device {
-        val id = runSettings.deviceId
-        return if (id != null) {
-            processRunner.queryDevice(id) ?: userReadableError("Unable to find the iOS simulator with the specified id: `$id`")
-        } else {
-            processRunner.pickBestDevice() ?: userReadableError("Unable to detect any usable iOS simulator, check your environment")
-        }
-    }
-
-    private suspend fun checkAppIsSigned(appPath: Path): Boolean = processRunner.runProcess(
-        workingDir = Path("."),
-        command = ["codesign", "-v", appPath.absolutePathString()],
-        outputMode = ProcessOutputMode.Discard,
-    ).exitCode == 0
+    class Name(compilation: Compilation) : CompilationTaskName<EmptyTaskResult>(
+        compilation = compilation,
+        internalName = "runIosApp",
+        operationMoniker = "running iOS app",
+    )
 }

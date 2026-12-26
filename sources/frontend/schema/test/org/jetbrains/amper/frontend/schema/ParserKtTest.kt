@@ -9,11 +9,13 @@ import org.jetbrains.amper.frontend.helpers.TestSystemInfo
 import org.jetbrains.amper.frontend.helpers.aomTest
 import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.system.info.OsFamily
+import org.junit.jupiter.api.Tag
 import kotlin.io.path.Path
 import kotlin.io.path.div
 import kotlin.test.Ignore
 import kotlin.test.Test
 
+@Tag("gold-file")
 internal class ParserKtTest : FrontendTestCaseBase(Path("testResources") / "parser") {
 
     @Test
@@ -135,16 +137,6 @@ internal class ParserKtTest : FrontendTestCaseBase(Path("testResources") / "pars
     }
 
     @Test
-    fun `check kotlin serialization settings with 'none' short form`() {
-        aomTest("kotlin-serialization-none")
-    }
-
-    @Test
-    fun `check kotlin serialization settings with enabled and format`() {
-        aomTest("kotlin-serialization-enabled-and-format")
-    }
-
-    @Test
     fun `check lombok settings with default version`() {
         aomTest("lombok-default-version")
     }
@@ -155,18 +147,38 @@ internal class ParserKtTest : FrontendTestCaseBase(Path("testResources") / "pars
     }
 
     @Test
+    fun `check ktor openApi settings`() {
+        aomTest("ktor-openapi")
+    }
+
+    @Test
+    fun `check ktor openApi settings with custom version`() {
+        aomTest("ktor-openapi-custom-version")
+    }
+
+    @Test
     fun `check android sdk version`() {
         aomTest("21-android-sdk-version")
     }
 
     @Test
     fun `check android sdk version 37 is accepted`() {
-        aomTest("android-sdk-37")
+        aomTest("android-sdk-37-shorthand")
+    }
+
+    @Test
+    fun `minor api level is 0 when the major api level is explicitly set to the default value`() {
+        aomTest("android-sdk-explicit-major-same-as-default")
+    }
+
+    @Test
+    fun `minor api level is 0 when the major api level is explicitly set to a non-default value`() {
+        aomTest("android-sdk-36-explicit")
     }
 
     @Test
     fun `android namespace set`() {
-        aomTest("android-namespace-setting")
+        aomTest("android-application-id-setting")
     }
 
     @Test
@@ -179,8 +191,8 @@ internal class ParserKtTest : FrontendTestCaseBase(Path("testResources") / "pars
     }
 
     @Test
-    fun tasks() {
-        aomTest("tasks")
+    fun `module task dependencies are no longer supported`() {
+        aomTest("tasks", expectedError = "Unknown property `tasks`")
     }
 
     @Test
@@ -196,6 +208,31 @@ internal class ParserKtTest : FrontendTestCaseBase(Path("testResources") / "pars
     @Test
     fun `parcelize options`() {
         aomTest("parcelize-options")
+    }
+
+    @Test
+    fun `desugaring enabled`() {
+        aomTest("desugaring-enabled")
+    }
+
+    @Test
+    fun `desugaring options`() {
+        aomTest("desugaring-options")
+    }
+
+    @Test
+    fun `desugaring library without version`() {
+        aomTest("desugaring-library-no-version")
+    }
+
+    @Test
+    fun `desugaring in android fragment settings`() {
+        aomTest("desugaring-android-fragment")
+    }
+
+    @Test
+    fun `desugaring library in android fragment settings`() {
+        aomTest("desugaring-fragment-library")
     }
 
     @Test

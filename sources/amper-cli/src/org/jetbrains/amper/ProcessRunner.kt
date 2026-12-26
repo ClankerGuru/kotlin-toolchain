@@ -8,7 +8,7 @@ import io.opentelemetry.api.trace.Span
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.amper.cli.telemetry.setProcessResultAttributes
-import org.jetbrains.amper.intellij.CommandLineUtils
+import org.jetbrains.amper.cli.quoting.quoteForCurrentPlatform
 import org.jetbrains.amper.processes.ProcessInput
 import org.jetbrains.amper.processes.ProcessResult
 import org.jetbrains.amper.processes.output.ProcessOutputMode
@@ -40,6 +40,9 @@ class ProcessRunner(
      *
      * If a [span] is provided, extra attributes are added to it about the process result (exit code, stdout, stderr).
      *
+     * By default, the child process inherits the environment of the current process. Use [configureEnvironment] to
+     * add, remove, or change environment variables from the environment map.
+     *
      * If this function is canceled before the process has terminated, it kills the process (first normally, then
      * forcibly), and cleans the stream readers. If the process is not killable and hangs, this function will also hang
      * instead of returning (otherwise the zombie process could leak).
@@ -53,28 +56,26 @@ class ProcessRunner(
         workingDir: Path,
         command: List<String>,
         span: Span? = null,
-        environment: Map<String, String> = emptyMap(),
+        configureEnvironment: MutableMap<String, String>.() -> Unit = {},
         outputMode: ProcessOutputMode<R>,
         input: ProcessInput = ProcessInput.Inherit,
     ): R {
         logger.debug("[cmd] ${ShellQuoting.quoteArgumentsPosixShellWay(command.toList())}")
 
         val result = withContext(Dispatchers.IO) {
-            val environmentWithTelemetry = buildMap {
-                put(OTEL_PARENT_CONTEXT_ENV_VAR, ChildProcessTelemetry.createSerializedParentContextData())
-                put(OTEL_FOLDER_ENV_VAR, telemetryDir.pathString)
-                putAll(environment)
-            }
-
             org.jetbrains.amper.processes.runProcess(
                 workingDir = workingDir,
-                // Why quoteCommandLineForCurrentPlatform:
+                // Why quoting is needed:
                 // ProcessBuilder does not correctly escape its arguments on Windows
                 // generally, JDK developers do not think that executed command should receive the same arguments as passed to ProcessBuilder
                 // see, e.g., https://bugs.openjdk.org/browse/JDK-8131908
                 // this code is mostly tested by AmperBackendTest.simple multiplatform cli on jvm
-                command = CommandLineUtils.quoteCommandLineForCurrentPlatform(command),
-                environment = environmentWithTelemetry,
+                command = quoteForCurrentPlatform(command),
+                configureEnvironment = {
+                    put(OTEL_PARENT_CONTEXT_ENV_VAR, ChildProcessTelemetry.createSerializedParentContextData())
+                    put(OTEL_FOLDER_ENV_VAR, telemetryDir.pathString)
+                    configureEnvironment()
+                },
                 input = input,
                 outputMode = outputMode,
             )

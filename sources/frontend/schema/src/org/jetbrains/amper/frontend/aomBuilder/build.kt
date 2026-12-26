@@ -4,24 +4,23 @@
 
 package org.jetbrains.amper.frontend.aomBuilder
 
-import com.intellij.openapi.vfs.VirtualFile
 import org.jetbrains.amper.core.UsedInIdePlugin
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.BomDependency
 import org.jetbrains.amper.frontend.DefaultScopedNotation
-import org.jetbrains.amper.frontend.FrontendPathResolver
+import org.jetbrains.amper.frontend.FileContentProvider
+import org.jetbrains.amper.frontend.LocalSwiftPMDependencyNotation
 import org.jetbrains.amper.frontend.MavenDependency
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Notation
+import org.jetbrains.amper.frontend.RemoteSwiftPMDependencyNotation
 import org.jetbrains.amper.frontend.VersionCatalog
 import org.jetbrains.amper.frontend.aomBuilder.plugins.buildAndApplyPlugins
 import org.jetbrains.amper.frontend.api.Trace
-import org.jetbrains.amper.frontend.api.asTrace
 import org.jetbrains.amper.frontend.catalogs.builtInCatalog
 import org.jetbrains.amper.frontend.catalogs.substituteCatalogDependencies
 import org.jetbrains.amper.frontend.contexts.DefaultInheritance
 import org.jetbrains.amper.frontend.contexts.MainTestInheritance
-import org.jetbrains.amper.frontend.contexts.PathCtx
 import org.jetbrains.amper.frontend.contexts.PathInheritance
 import org.jetbrains.amper.frontend.contexts.plus
 import org.jetbrains.amper.frontend.contexts.tryReadMinimalModule
@@ -31,6 +30,7 @@ import org.jetbrains.amper.frontend.diagnostics.TreeDiagnosticFactories
 import org.jetbrains.amper.frontend.diagnostics.UnresolvedModuleDependency
 import org.jetbrains.amper.frontend.plus
 import org.jetbrains.amper.frontend.processing.addImplicitDependencies
+import org.jetbrains.amper.frontend.processing.configureDesugaringDefaults
 import org.jetbrains.amper.frontend.processing.configureLombokDefaults
 import org.jetbrains.amper.frontend.processing.configurePluginDefaults
 import org.jetbrains.amper.frontend.processing.configureSpringBootDefaults
@@ -45,6 +45,7 @@ import org.jetbrains.amper.frontend.schema.Module
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.Settings
 import org.jetbrains.amper.frontend.schema.UnscopedExternalMavenDependency
+import org.jetbrains.amper.frontend.schema.swiftpm.convertSchema
 import org.jetbrains.amper.frontend.schema.toMavenCoordinates
 import org.jetbrains.amper.frontend.tree.MappingNode
 import org.jetbrains.amper.frontend.tree.RefinedMappingNode
@@ -53,13 +54,16 @@ import org.jetbrains.amper.frontend.tree.completeTree
 import org.jetbrains.amper.frontend.tree.get
 import org.jetbrains.amper.frontend.tree.instance
 import org.jetbrains.amper.frontend.tree.mergeTrees
+import org.jetbrains.amper.frontend.tree.reading.YamlDocumentsCache
 import org.jetbrains.amper.frontend.types.SchemaTypingContext
 import org.jetbrains.amper.frontend.types.maven.MavenPluginDescriptionAdapter
 import org.jetbrains.amper.maven.MavenPluginXml
 import org.jetbrains.amper.plugins.schema.model.PluginData
 import org.jetbrains.amper.problems.reporting.ProblemReporter
+import org.jetbrains.amper.problems.reporting.mapConcurrentlyPreservingProblemOrder
 import org.jetbrains.amper.system.info.SystemInfo
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.name
 import kotlin.io.path.relativeTo
 
@@ -77,7 +81,7 @@ import kotlin.io.path.relativeTo
  */
 @UsedInIdePlugin
 context(problemReporter: ProblemReporter)
-fun AmperProjectContext.readProjectModel(
+suspend fun AmperProjectContext.readProjectModel(
     pluginData: List<PluginData>,
     mavenPluginXmls: List<MavenPluginXml>,
 ): Model = doReadProjectModel(pluginData, mavenPluginXmls)
@@ -86,42 +90,41 @@ fun AmperProjectContext.readProjectModel(
  * Testable version of [readProjectModel].
  */
 context(problemReporter: ProblemReporter)
-internal fun AmperProjectContext.doReadProjectModel(
+internal suspend fun AmperProjectContext.doReadProjectModel(
     pluginData: List<PluginData>,
     mavenPluginXmls: List<MavenPluginXml>,
     systemInfo: SystemInfo = SystemInfo.CurrentHost,
 ): Model = context(
-    frontendPathResolver,
+    contentProvider,
     projectRoot,
     SchemaTypingContext(pluginData, mavenPluginXmls),
     systemInfo,
 ) {
-    // Parse all module files and perform preprocessing (templates, catalogs, etc.)
     val templateCache = hashMapOf<Path, MappingNode>()
-    val rawModulesByFile = amperModuleFiles.associateWith {
-        readModuleMergedTree(it, projectVersionsCatalog, templateCache)
-    }
+    val yamlCache = YamlDocumentsCache()
+    val rawModulesByFile = amperModuleFiles
+        .mapConcurrentlyPreservingProblemOrder { moduleFile, moduleReporter ->
+            moduleFile to context(moduleReporter, yamlCache) {
+                readModuleMergedTree(moduleFile, projectVersionsCatalog, templateCache)
+            }
+        }
+        .toMap()
 
     val unreadableModuleFiles = rawModulesByFile.filterValues { it == null }.keys
     val rawModules = rawModulesByFile.values.filterNotNull()
 
-    // Build [AmperModule]s.
-    val modules = buildAmperModules(rawModules)
-
-    // Do some alterations to the built modules.
-    modules.forEach { it.module.addImplicitDependencies() }
-
-    // Load plugins that exist in the project
+    val modules = initializeModuleDependencies(rawModules)
     val amperPlugins = buildAndApplyPlugins(pluginData, modules)
-    
-    // Add read maven plugin xmls.
-    modules.forEach { 
-        it.module.amperMavenPluginsDescriptions = mavenPluginXmls.map(::MavenPluginDescriptionAdapter) 
+    modules.forEach {
+        it.module.amperMavenPluginsDescriptions = mavenPluginXmls.map(::MavenPluginDescriptionAdapter)
     }
 
-    // Perform diagnostics.
-    AomSingleModuleDiagnosticFactories.forEach { diagnostic ->
-        modules.forEach { diagnostic.analyze(it.module, problemReporter) }
+    AomSingleModuleDiagnosticFactories.mapConcurrentlyPreservingProblemOrder { diagnostic, reporter ->
+        context(reporter) {
+            modules.mapConcurrentlyPreservingProblemOrder { module, moduleReporter ->
+                diagnostic.analyze(module.module, moduleReporter)
+            }
+        }
     }
     val model = DefaultModel(
         projectRoot = projectRoot.path,
@@ -129,23 +132,26 @@ internal fun AmperProjectContext.doReadProjectModel(
         unreadableModuleFiles = unreadableModuleFiles,
         amperPlugins = amperPlugins,
     )
-    AomModelDiagnosticFactories.forEach { it.analyze(model, problemReporter) }
+    AomModelDiagnosticFactories.mapConcurrentlyPreservingProblemOrder { factory, reporter ->
+        factory.analyze(model, reporter)
+    }
     return model
 }
 
 context(
     problemReporter: ProblemReporter,
     types: SchemaTypingContext,
-    pathResolver: FrontendPathResolver,
+    contentProvider: FileContentProvider,
     _: AmperFrontendProjectRoot,
     _: SystemInfo,
+    _: YamlDocumentsCache,
 )
 internal fun readModuleMergedTree(
-    moduleFile: VirtualFile,
+    moduleFile: Path,
     projectVersionsCatalog: VersionCatalog?,
     templatesCache: MutableMap<Path, MappingNode> = hashMapOf(),
 ): ModuleBuildCtx? {
-    val moduleCtx = PathCtx(moduleFile.toNioPath(), moduleFile.asPsi().asTrace())
+    val moduleCtx = moduleFile.asPathCtx()
 
     // Read the initial module file.
     // FIXME Reuse single read tree both for module building and minimal module building
@@ -154,14 +160,14 @@ internal fun readModuleMergedTree(
     // Read the whole module and used templates (including nested ones).
     val treesReadResult = readWithTemplates(moduleFile, types.moduleDeclaration, templatesCache)
 
-    val modulePsiDir = pathResolver.toPsiDirectory(moduleFile.parent) ?: error("A module file necessarily has a parent")
+    val moduleDir = moduleFile.parent ?: error("A module file necessarily has a parent")
 
     val preProcessedTree = mergeTrees(treesReadResult.trees)
-        .configurePluginDefaults(moduleDir = modulePsiDir, product = minimalModule.module.product)
+        .configurePluginDefaults(moduleDir = moduleDir, product = minimalModule.module.product)
 
     val pathInheritance = PathInheritance(
         templateGraph = treesReadResult.templateGraph,
-        rootPath = moduleFile.toNioPath(),
+        rootPath = moduleFile,
     )
     val combinedInheritance = minimalModule.platformsInheritance +
             pathInheritance +
@@ -184,6 +190,7 @@ internal fun readModuleMergedTree(
         .substituteComposeOsSpecific()  // must be after catalog substitution
         .configureSpringBootDefaults(preProcessedCommonSettings.springBoot)
         .configureLombokDefaults(preProcessedCommonSettings.lombok)
+        .configureDesugaringDefaults(preProcessedCommonSettings.android.desugaring)
 
     // Create a common `Module` schema node needed later for `AmperModule` configuration.
     val processedCommonTree = refiner.refineTree(processedTree, setOf(moduleCtx))
@@ -204,8 +211,7 @@ internal fun readModuleMergedTree(
         catalog = effectiveCatalog,
         moduleCtxModule = commonModule,
         pluginsTree = pluginsTree,
-        pathResolver = pathResolver,
-        problemReporter = problemReporter,
+        module = commonModule.buildDefaultModule(moduleFile, effectiveCatalog),
     )
 }
 
@@ -213,30 +219,47 @@ internal fun readModuleMergedTree(
  * Build and resolve internal module dependencies.
  */
 context(_: ProblemReporter, _: SchemaTypingContext, _: AmperFrontendProjectRoot)
-private fun buildAmperModules(
+private suspend fun initializeModuleDependencies(
     modules: List<ModuleBuildCtx>,
 ): List<ModuleBuildCtx> {
-    val dir2module = modules.associate { it.moduleFile.parent.toNioPath() to it.module }
-    val reportedUnresolvedModules = mutableSetOf<Trace>()
+    val dir2module = modules.associate { it.moduleFile.parent to it.module }
+    // The same unresolved dependency may be requested from several modules that are processed concurrently.
+    val reportedUnresolvedModules = ConcurrentHashMap.newKeySet<Trace>()
 
-    modules.forEach { module ->
-        // Do build seeds and propagate settings.
-        val seeds = module.moduleCtxModule.buildFragmentSeeds()
-
-        val moduleFragments = createFragments(seeds, module) {
-            it.resolveInternalDependency(dir2module, reportedUnresolvedModules)
-        }
-        val [leaves, testLeaves] = moduleFragments.filterIsInstance<DefaultLeafFragment>().partition { !it.isTest }
-
-        module.module.apply {
-            mavenPluginSettings = module.moduleCtxModule.mavenPlugins
-            fragments = moduleFragments
-            artifacts = createArtifacts(false, module.module.type, leaves) +
-                    createArtifacts(true, module.module.type, testLeaves)
+    return modules.mapConcurrentlyPreservingProblemOrder { module, moduleReporter ->
+        context(moduleReporter) {
+            module.initializeFragmentsAndDependencies(dir2module, reportedUnresolvedModules)
         }
     }
+}
 
-    return modules
+context(_: ProblemReporter, _: SchemaTypingContext, _: AmperFrontendProjectRoot)
+private fun ModuleBuildCtx.initializeFragmentsAndDependencies(
+    moduleDir2module: Map<Path, AmperModule>,
+    reportedUnresolvedModules: MutableSet<Trace>,
+): ModuleBuildCtx {
+    // Do build seeds and propagate settings.
+    val seeds = moduleCtxModule.buildFragmentSeeds()
+
+    val moduleFragments = createFragments(seeds, this) {
+        it.resolveInternalDependency(
+            moduleDir2module,
+            reportedUnresolvedModules,
+            moduleFile.parent,
+        )
+    }
+
+    val [leaves, testLeaves] = moduleFragments.filterIsInstance<DefaultLeafFragment>().partition { !it.isTest }
+
+    module.apply {
+        mavenPluginSettings = moduleCtxModule.mavenPlugins
+        fragments = moduleFragments
+        artifacts = createArtifacts(false, module.type, leaves) +
+                createArtifacts(true, module.type, testLeaves)
+    }
+    module.addImplicitDependencies()
+
+    return this
 }
 
 private fun createArtifacts(
@@ -255,6 +278,7 @@ context(_: ProblemReporter, _: AmperFrontendProjectRoot)
 private fun Dependency.resolveInternalDependency(
     moduleDir2module: Map<Path, AmperModule>,
     reportedUnresolvedModules: MutableSet<Trace>,
+    resolvingModulePath: Path,
 ): Notation? = when (this) {
     is ExternalMavenDependency -> MavenDependency(
         coordinates = toMavenCoordinates(),
@@ -267,6 +291,14 @@ private fun Dependency.resolveInternalDependency(
     is org.jetbrains.amper.frontend.schema.BomDependency -> BomDependency(
         // We can safely caset here, because catalogs were substituted.
         coordinates = (bom as UnscopedExternalMavenDependency).toMavenCoordinates(),
+        trace = trace,
+    )
+    is org.jetbrains.amper.frontend.schema.RemoteSwiftPMDependencySchema -> RemoteSwiftPMDependencyNotation(
+        swiftPMDependency = swiftPackage.convertSchema(),
+        trace = trace,
+    )
+    is org.jetbrains.amper.frontend.schema.LocalSwiftPMDependencySchema -> LocalSwiftPMDependencyNotation(
+        swiftPMDependency = localSwiftPackage.convertSchema(resolvingModulePath),
         trace = trace,
     )
     is CatalogDependency -> error("Catalog dependency must be processed earlier!")

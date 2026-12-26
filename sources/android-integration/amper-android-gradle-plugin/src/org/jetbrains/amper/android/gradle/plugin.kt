@@ -4,10 +4,12 @@
 package org.jetbrains.amper.android.gradle
 
 import com.android.build.api.component.analytics.AnalyticsEnabledComponent
+import com.android.build.api.dsl.AndroidSourceDirectorySet
 import com.android.build.api.dsl.ApplicationExtension
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
 import com.android.build.api.variant.Component
 import com.android.build.gradle.internal.component.ComponentCreationConfig
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -17,7 +19,6 @@ import org.gradle.api.invocation.Gradle
 import org.gradle.api.plugins.BasePluginExtension
 import org.gradle.api.plugins.ExtraPropertiesExtension
 import org.gradle.api.problems.Problems
-import org.gradle.api.problems.Severity
 import org.gradle.api.provider.Property
 import org.gradle.tooling.provider.model.ToolingModelBuilderRegistry
 import org.jetbrains.amper.android.AndroidBuildRequest
@@ -29,9 +30,12 @@ import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.LocalModuleDependency
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.aomBuilder.GOOGLE_REPOSITORY_URL
 import org.jetbrains.amper.frontend.aomBuilder.readProjectModel
 import org.jetbrains.amper.frontend.project.AmperProjectContext
 import org.jetbrains.amper.frontend.schema.ProductType
+import org.jetbrains.amper.frontend.schema.desugarJdkLibsCoordinates
+import org.jetbrains.amper.frontend.schema.effectiveNamespace
 import org.jetbrains.amper.frontend.schema.keyAlias
 import org.jetbrains.amper.frontend.schema.keyPassword
 import org.jetbrains.amper.frontend.schema.storeFile
@@ -48,6 +52,7 @@ import javax.xml.stream.XMLInputFactory
 import javax.xml.stream.XMLOutputFactory
 import kotlin.io.path.Path
 import kotlin.io.path.absolute
+import kotlin.io.path.absolutePathString
 import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.isSameFileAs
@@ -106,6 +111,8 @@ val AmperModule.buildDir: Path get() = buildFile.parent
 
 private const val SIGNING_CONFIG_NAME = "sign"
 
+private const val CORE_LIBRARY_DESUGARING_CONFIGURATION = "coreLibraryDesugaring"
+
 /**
  * AGP's `onVariants` callback delivers either the real variant (which implements [ComponentCreationConfig]) or, when
  * Gradle build profiling is enabled, an [AnalyticsEnabledComponent] wrapper around it. Unwrap to reach AGP's internal
@@ -120,8 +127,17 @@ class AmperAndroidIntegrationProjectPlugin @Inject constructor(private val probl
         val rootProjectBuildDir = project.rootProject.layout.buildDirectory.asFile.get().toPath()
         val buildDir = rootProjectBuildDir / project.path.replace(":", "_")
         project.layout.buildDirectory.set(buildDir.toFile())
-        project.repositories.google()
-        if (!MavenCentralDefaultConfiguration.isDirectUrl) {
+
+        if (!GOOGLE_REPOSITORY_URL.isDefaultUrl) {
+            project.repositories.maven { repo ->
+                repo.name = "Maven Google (proxy)"
+                repo.setUrl(GOOGLE_REPOSITORY_URL.url)
+            }
+        } else {
+            project.repositories.google()
+        }
+
+        if (!MavenCentralDefaultConfiguration.isDefaultUrl) {
             project.repositories.maven { repo ->
                 repo.name = "Maven Central (proxy)"
                 repo.setUrl(MavenCentralDefaultConfiguration.url)
@@ -147,7 +163,13 @@ class AmperAndroidIntegrationProjectPlugin @Inject constructor(private val probl
             .firstOrNull { it.platforms.contains(Platform.ANDROID) } ?: return
 
         val androidSettings = androidFragment.settings.android
-        androidExtension.compileSdk = androidSettings.compileSdk.versionNumber
+        androidExtension.buildToolsVersion = androidSettings.buildToolsVersion
+        androidExtension.compileSdk {
+            version = release(androidSettings.compileSdk.apiLevel.versionNumber) {
+                minorApiLevel = androidSettings.compileSdk.minorApiLevel
+                sdkExtension = androidSettings.compileSdk.sdkExtension
+            }
+        }
 
         val signing = androidSettings.signing
 
@@ -190,10 +212,25 @@ class AmperAndroidIntegrationProjectPlugin @Inject constructor(private val probl
             versionCode = androidSettings.versionCode
             versionName = androidSettings.versionName
             if (module.type == ProductType.ANDROID_APP) {
-                applicationId = androidSettings.applicationId
+                applicationId = checkNotNull(androidSettings.applicationId) {
+                    "Application ID must have been specified for the module ${module.userReadableName} and verified by the frontend"
+                }
             }
+            // An empty set means "no filtering", which is AGP's default, so this is a no-op when unset.
+            ndk.abiFilters.addAll(androidSettings.abiFilters.map { it.value })
         }
-        androidExtension.namespace = androidSettings.namespace
+        androidExtension.namespace = androidSettings.effectiveNamespace(module)
+
+        val desugaring = androidSettings.desugaring
+        if (desugaring.enabled) {
+            androidExtension.compileOptions.isCoreLibraryDesugaringEnabled = true
+            // The desugared library is consumed by AGP's dexing from a dedicated configuration, not from the
+            // regular classpaths, which is why it has no dependency in the DSL and is declared here instead.
+            project.dependencies.add(
+                CORE_LIBRARY_DESUGARING_CONFIGURATION,
+                desugaring.desugarJdkLibsCoordinates,
+            )
+        }
 
         androidExtension.packaging.resources {
             val resourcePackaging = androidSettings.resourcePackaging
@@ -229,9 +266,9 @@ class AmperAndroidIntegrationProjectPlugin @Inject constructor(private val probl
                 .singleSourceRoot("Android application must have a single source root")
                 .resolve("AndroidManifest.xml")
             it.manifest.srcFile(androidApplicationSourceRoot)
-            it.assets.setSrcDirs(setOf(module.buildDir.resolve("assets")))
-            it.res.setSrcDirs(setOf(module.buildDir.resolve("res")))
-            it.jniLibs.setSrcDirs(setOf(module.buildDir.resolve("jniLibs")))
+            it.assets.replaceDirectoriesWith(module.buildDir.resolve("assets"))
+            it.res.replaceDirectoriesWith(module.buildDir.resolve("res"))
+            it.jniLibs.replaceDirectoriesWith(module.buildDir.resolve("jniLibs"))
         }
 
         val androidComponents =
@@ -332,13 +369,15 @@ class AmperAndroidIntegrationSettingsPlugin @Inject constructor(private val tool
         val model = with(NoopProblemReporter) {
             val projectContext = AmperProjectContext.create(rootDir = projectRoot, buildDir = null)
                 ?: error("Invalid project root passed to the delegated Android Gradle build: $projectRoot")
-            projectContext.readProjectModel(
-                // We do not recover/pass plugin data here,
-                // as it currently can't influence project configuration (besides tasks)
-                // Any "unknown property" errors are going to be ignored here.
-                pluginData = emptyList(),
-                mavenPluginXmls = emptyList(),
-            )
+            runBlocking {
+                projectContext.readProjectModel(
+                    // We do not recover/pass plugin data here,
+                    // as it currently can't influence project configuration (besides tasks)
+                    // Any "unknown property" errors are going to be ignored here.
+                    pluginData = emptyList(),
+                    mavenPluginXmls = emptyList(),
+                )
+            }
         }
 
         settings.gradle.knownModel = model
@@ -417,4 +456,9 @@ fun adjustXmlFactories() {
         XMLEventFactory::class.qualifiedName!!,
         "com.sun.xml.internal.stream.events.XMLEventFactoryImpl"
     )
+}
+
+private fun AndroidSourceDirectorySet.replaceDirectoriesWith(directory: Path) {
+    directories.clear()
+    directories.add(directory.absolutePathString())
 }

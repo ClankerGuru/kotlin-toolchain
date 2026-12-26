@@ -9,6 +9,7 @@ import org.jetbrains.amper.dependency.resolution.MavenDependencyNode
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.frontend.schema.DefaultVersions
 import org.jetbrains.amper.test.dr.toMavenCoordinates
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.TestInfo
 import java.nio.file.Path
 import kotlin.io.path.div
@@ -30,6 +31,7 @@ import kotlin.test.assertNotNull
  *    It will be fixed in the nearest future (as soon as Amper IDE plugin started calling
  *    CLI for running application instead of reusing module classpath from the Workspace model)
  */
+@Tag("gold-file")
 class ModuleDependenciesGraphMultiplatformTest : BaseModuleDrTest() {
     override val testGoldenFilesRoot: Path = super.testGoldenFilesRoot / "moduleDependenciesGraphMultiplatform"
 
@@ -227,7 +229,7 @@ class ModuleDependenciesGraphMultiplatformTest : BaseModuleDrTest() {
                 "org.jetbrains.compose.runtime:runtime:${DefaultVersions.compose}" to "org.jetbrains.compose.runtime:runtime-desktop:${DefaultVersions.compose}",
                 "org.jetbrains.compose.foundation:foundation:${DefaultVersions.compose}" to "org.jetbrains.compose.foundation:foundation-desktop:${DefaultVersions.compose}",
                 // Note: this has to be updated when changing the 'compose' version. See composeMaterial3VersionForCMPVersion() in catalog.kt
-                "org.jetbrains.compose.material3:material3:1.11.0-alpha07" to "org.jetbrains.compose.material3:material3-desktop:1.11.0-alpha07",
+                "org.jetbrains.compose.material3:material3:1.12.0-alpha03" to "org.jetbrains.compose.material3:material3-desktop:1.12.0-alpha03",
             )
         )
     }

@@ -6,10 +6,12 @@ package org.jetbrains.amper.frontend.schema.diagnostics
 
 import org.jetbrains.amper.frontend.helpers.FrontendTestCaseBase
 import org.jetbrains.amper.frontend.helpers.diagnosticsTest
+import org.junit.jupiter.api.Tag
 import kotlin.io.path.Path
 import kotlin.io.path.div
 import kotlin.test.Test
 
+@Tag("gold-file")
 class SettingsDiagnosticsTest : FrontendTestCaseBase(Path("testResources") / "diagnostics") {
     @Test
     fun `compose version when compose disabled`() {
@@ -19,11 +21,6 @@ class SettingsDiagnosticsTest : FrontendTestCaseBase(Path("testResources") / "di
     @Test
     fun `serialization version when serialization disabled`() {
         diagnosticsTest("serialization-version-disabled")
-    }
-
-    @Test
-    fun `no redundancy for kotlin serialization format`() {
-        diagnosticsTest("setting-no-redundancy-kotlin-serialization")
     }
 
     @Test
@@ -67,12 +64,7 @@ class SettingsDiagnosticsTest : FrontendTestCaseBase(Path("testResources") / "di
     }
 
     @Test
-    fun `compose material3 with unknown version mapping`() {
-        diagnosticsTest("compose-material3-unknown-version")
-    }
-
-    @Test
-    fun `compose material3 with known version mapping`() {
-        diagnosticsTest("compose-material3-known-version")
+    fun `jdk version too low`() {
+        diagnosticsTest("jdk-version-too-low")
     }
 }

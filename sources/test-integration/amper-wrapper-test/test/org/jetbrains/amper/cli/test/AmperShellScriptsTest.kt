@@ -9,11 +9,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.jetbrains.amper.core.AmperUserCacheRoot
+import org.jetbrains.amper.events.sink.NoopEventSink
 import org.jetbrains.amper.frontend.schema.JvmDistribution
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.jdk.provisioning.JdkProvider
 import org.jetbrains.amper.jdk.provisioning.JdkProvisioningCriteria
 import org.jetbrains.amper.jdk.provisioning.orThrow
+import org.jetbrains.amper.stdlib.hashing.sha256
+import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.test.AmperCliWithWrapperTestBase
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.JavaHomeMode
@@ -21,9 +24,15 @@ import org.jetbrains.amper.test.LocalAmperPublication
 import org.jetbrains.amper.test.TempDirExtension
 import org.jetbrains.amper.wrapper.AmperWrapperData
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertNotNull
 import org.junit.jupiter.api.extension.RegisterExtension
 import java.nio.file.Path
+import java.security.KeyStore
+import java.security.cert.Certificate
+import java.security.cert.X509Certificate
+import kotlin.io.path.PathWalkOption
 import kotlin.io.path.copyToRecursively
 import kotlin.io.path.div
 import kotlin.io.path.exists
@@ -31,12 +40,15 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.notExists
 import kotlin.io.path.readText
+import kotlin.io.path.walk
 import kotlin.io.path.writeText
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
+@Tag("slow")
+@Tag("cli-test-group-infra")
 class AmperShellScriptsTest : AmperCliWithWrapperTestBase() {
     @RegisterExtension
     private val tempDirExtension = TempDirExtension()
@@ -78,12 +90,12 @@ class AmperShellScriptsTest : AmperCliWithWrapperTestBase() {
         assertTrue("Process output must contain welcome banner the first time. Output:\n${result1.stdout}") {
             result1.stdout.contains("Welcome")
         }
-        val nDownloadingLines1 = result1.stdout.lines().count { it.startsWith("Downloading ") }
-        assertEquals(
-            2,
-            nDownloadingLines1,
-            "Process output must have 'Downloading ' line twice the first time, got $nDownloadingLines1. Output:\n${result1.stdout}"
-        )
+        assertTrue("Process output must contain the distribution download. Output:\n${result1.stdout}") {
+            result1.stdout.contains("Downloading Kotlin Toolchain distribution")
+        }
+        assertTrue("Process output must contain the JRE download for the CLI. Output:\n${result1.stdout}") {
+            result1.stdout.contains("Downloading Kotlin CLI runtime")
+        }
 
         val result2 = runAmper(
             workingDir = tempDir,
@@ -127,7 +139,7 @@ class AmperShellScriptsTest : AmperCliWithWrapperTestBase() {
             bootstrapCacheDir = bootstrapCacheDir,
             // We want to test the proper download of the JRE to the bootstrap dir, so we have to unset this
             amperJavaHomeMode = JavaHomeMode.ForceUnset,
-            environment = mapOf("KOTLIN_CLI_NO_WELCOME_BANNER" to "1"),
+            configureEnvironment = { put("KOTLIN_CLI_NO_WELCOME_BANNER", "1") },
         )
         assertFalse("Process output must NOT contain welcome banner even the first time when disabled. Output:\n${result1.stdout}") {
             result1.stdout.contains("Welcome")
@@ -232,12 +244,14 @@ class AmperShellScriptsTest : AmperCliWithWrapperTestBase() {
     private suspend fun provisionZulu25(): Path {
         val fakeUserCacheRoot = AmperUserCacheRoot(Dirs.userCacheRoot)
         val incrementalCache = IncrementalCache(stateRoot = tempDir, codeVersion = "1")
-        val jdkResult = JdkProvider(fakeUserCacheRoot, incrementalCache = incrementalCache).provisionJdk(
-            JdkProvisioningCriteria(
-                majorVersion = 25,
-                distributions = listOf(JvmDistribution.AzulZulu),
+        val jdkResult = context(NoopEventSink) {
+            JdkProvider(fakeUserCacheRoot, incrementalCache = incrementalCache).provisionJdk(
+                JdkProvisioningCriteria(
+                    majorVersion = 25,
+                    distributions = listOf(JvmDistribution.AzulZulu),
+                )
             )
-        )
+        }
         return jdkResult.orThrow().homeDir
     }
 
@@ -316,4 +330,62 @@ class AmperShellScriptsTest : AmperCliWithWrapperTestBase() {
             result.stderr.replace("\r", "").replace("\n", "").matches(expectedErrorRegex)
         }
     }
+
+    @Test
+    fun `the provisioned JRE doesn't contain compromised CA certs`() = runBlocking {
+        val bootstrapCacheDir = tempDir.resolve("boot strap")
+
+        runAmper(workingDir = tempDir, args = ["--version"], bootstrapCacheDir = bootstrapCacheDir)
+
+        val jreExtractDir = bootstrapCacheDir.listDirectoryEntries("zulu*").singleOrNull()
+        assertNotNull(jreExtractDir, "a JRE should be provisioned")
+
+        val caCertsStore = jreExtractDir.findRealJreHome().resolve("lib/security/cacerts")
+
+        @Suppress("BlockingMethodInNonBlockingContext") // we are literally in runBlocking, we're fine.
+        val keyStore = KeyStore.getInstance(caCertsStore.toFile(), "changeit".toCharArray())
+        val compromisedCerts = keyStore.findCertsWithFingerprints([
+            "86:A1:EC:BA:08:9C:4A:8D:3B:BE:27:34:C6:12:BA:34:1D:81:3E:04:3C:F9:E8:A8:62:CD:5C:57:A3:6B:BE:6B",
+            "D7:A7:A0:FB:5D:7E:27:31:D7:71:E9:48:4E:BC:DE:F7:1D:5F:0C:3E:0A:29:48:78:2B:C8:3E:E0:EA:69:9E:F4",
+        ])
+        assertTrue(
+            compromisedCerts.isEmpty(),
+            "The provisioned JRE should not contain compromised certificates, got:\n" +
+                    compromisedCerts.joinToString("\n") {
+                        "- Issuer: ${it.issuerX500Principal}\n  Subject: ${it.subjectX500Principal}\n  Fingerprint: ${it.fingerprint}"
+                    }
+        )
+    }
+
+    private fun Path.findRealJreHome(): Path {
+        val javaBinaryName = if (OsFamily.current.isWindows) "java.exe" else "java"
+        return walk(PathWalkOption.BREADTH_FIRST, PathWalkOption.INCLUDE_DIRECTORIES)
+            .firstOrNull { it.resolve("bin/$javaBinaryName").exists() }
+            ?: error("JRE home not found")
+    }
+
+    private fun KeyStore.findCertsWithFingerprints(fingerprints: Set<String>): List<X509Certificate> = aliases()
+        .asSequence()
+        .flatMap { alias ->
+            getAllReachableCertificates(alias)
+                .filterIsInstance<X509Certificate>()
+                .filter { it.basicConstraints >= 0 && it.fingerprint in fingerprints }
+        }
+        .distinct()
+        .toList()
+
+    private fun KeyStore.getAllReachableCertificates(alias: String): List<Certificate> = buildList {
+        getCertificate(alias)?.let { add(it) }
+        getCertificateChain(alias)?.let { addAll(it) }
+    }
+
+    val fingerprintFormat = HexFormat {
+        upperCase = true
+        bytes {
+            byteSeparator = ":"
+        }
+    }
+
+    private val X509Certificate.fingerprint: String
+        get() = encoded.sha256().toHexString(fingerprintFormat)
 }

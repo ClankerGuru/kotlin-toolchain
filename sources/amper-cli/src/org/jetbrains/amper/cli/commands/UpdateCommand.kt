@@ -12,14 +12,18 @@ import com.github.ajalt.clikt.parameters.groups.single
 import com.github.ajalt.clikt.parameters.options.convert
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.flag
+import com.github.ajalt.clikt.parameters.options.help
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.path
-import com.github.ajalt.mordant.terminal.prompt
 import com.github.ajalt.mordant.terminal.success
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import org.apache.maven.artifact.versioning.ComparableVersion
+import org.jetbrains.amper.cli.context.GlobalCliContext
+import org.jetbrains.amper.cli.context.ProjectCliContext
+import org.jetbrains.amper.cli.terminal.promptBoolean
 import org.jetbrains.amper.cli.userReadableError
+import org.jetbrains.amper.cli.widgets.status.standaloneOperationProgressWidget
 import org.jetbrains.amper.core.downloader.Downloader
 import org.jetbrains.amper.core.downloader.amperHttpClient
 import org.jetbrains.amper.processes.ProcessInput
@@ -28,6 +32,8 @@ import org.jetbrains.amper.processes.ProcessResult
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runProcess
 import org.jetbrains.amper.processes.startLongLivedProcess
+import org.jetbrains.amper.stdlib.runtime.runOnJvmShutdown
+import org.jetbrains.amper.stdlib.url.CustomizableUrl
 import org.jetbrains.amper.system.info.OsFamily
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
@@ -51,7 +57,6 @@ import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
 import kotlin.io.path.extension
 import kotlin.io.path.fileAttributesViewOrNull
-import kotlin.io.path.fileSize
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isSameFileAs
 import kotlin.io.path.moveTo
@@ -66,26 +71,34 @@ private sealed class DesiredVersion {
     data class SpecificVersion(val version: String) : DesiredVersion()
 }
 
+private sealed class UpdateTarget {
+    data object Self : UpdateTarget()
+    data class InTargetDir(val targetDirPath: Path) : UpdateTarget()
+}
+
+private data class Wrappers(val sh: Path?, val bat: Path?)
+
 internal class UpdateCommand : AmperSubcommand(name = "update") {
 
-    val targetDir by option(
-        "--target-dir",
-        help = "The directory in which to update (or create) the wrappers — usually a project's root directory. " +
-                "By default, wrappers are updated (or created) in the current directory.",
-    ).path(mustExist = true, canBeFile = false, canBeDir = true)
-        /*
-        We could also decide that the default is to update the currently running wrapper.
-        (it can be implemented using the `KOTLIN_CLI_WRAPPER_PATH` env variable),
-        but the benefit would be marginal, and it would break amper-from-sources.
-        Let's not do anything until we handle the global Kotlin Toolchain installation / version in
-        project.yaml story. See AMPER-5156 and AMPER-4104.
-        */
-        .default(Path("."))
+    private val updateTarget by mutuallyExclusiveOptions(
+        option("--self")
+            .help("Update the wrapper that is running this update command, even when running inside a project. " +
+                    "This is default behavior when running the command outside any project.")
+            .flag()
+            .convert { UpdateTarget.Self },
+        option("--target-dir")
+            .help("The directory in which to update (or create) the wrappers — usually a project's root directory. " +
+                    "By default, if run inside a project, the project's wrappers are updated; " +
+                    "and if run outside a project, the running wrapper updates itself.")
+            .path(mustExist = true, canBeFile = false, canBeDir = true)
+            .convert { UpdateTarget.InTargetDir(it) },
+    )
+        .single() // fail if both --target-dir and --self are used at the same time
 
     private val repository by option(
         "-r", "--repository",
         help = "The URL of the maven repository to download the Kotlin wrapper scripts from",
-    ).default("https://packages.jetbrains.team/maven/p/amper/amper")
+    ).default(KOTLIN_CLI_DOWNLOAD_ROOT_URL)
 
     private val desiredVersion by mutuallyExclusiveOptions(
         option("--dev", help = "Use the latest development version instead of the official release")
@@ -101,19 +114,33 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
     private val create by option("-c", "--create", help = "Create the Kotlin wrappers if they don't exist yet")
         .flag()
 
-    override fun help(context: Context): String = "Update the Kotlin Toolchain to the latest version or a specific version."
+    override fun help(context: Context): String = """
+        Update the Kotlin Toolchain to the latest version or a specific version.
+        
+        If this command is run outside a project, the running `kotlin` command updates itself (that would usually be 
+        your globally installed `kotlin` CLI).
+        
+        If this command is run in a project (in the root directory or a subdirectory), the wrappers of the current 
+        project are updated, no matter whether you're using the local `./kotlin` or a globally installed `kotlin` CLI.
+        
+        To update the currently running wrapper while inside a project directory, use the `--self` option.
+        This means you can update the globally installed `kotlin` CLI with `kotlin update --self`.
+        **Watch out: if you do this, your project's wrapper scripts will not be updated, an the global `kotlin` CLI
+        will still use the Kotlin Toolchain version dictated by the project-local wrappers when running commands in 
+        this project.**
 
-    override fun helpEpilog(context: Context): String =
-        "This command can also be used to create Kotlin wrapper scripts in a directory if they don't exist yet."
+        This command can also be used to create Kotlin wrapper scripts in a directory if they don't exist yet.
+        Use the `--create` option to do this without being prompted.
+    """.trimIndent()
 
     private val runningWrapper by lazy { Path(System.getenv("KOTLIN_CLI_WRAPPER_PATH")).absolute() }
 
     override suspend fun run() {
-        val bashWrapperPath = targetDir.resolve("kotlin")
-        val batWrapperPath = targetDir.resolve("kotlin.bat")
-        checkNotDirectories(bashWrapperPath, batWrapperPath)
-        if (!create) {
-            confirmCreateIfMissingWrappers(bashWrapperPath, batWrapperPath)
+        val effectiveTarget = updateTarget ?: inferTarget()
+        val targetWrappers = effectiveTarget.wrappers()
+        checkNotDirectories(targetWrappers)
+        if (!create && effectiveTarget is UpdateTarget.InTargetDir) {
+            confirmCreateIfMissingWrappers(effectiveTarget, targetWrappers)
         }
 
         val version = desiredVersion.resolve()
@@ -123,8 +150,10 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
         val newBatWrapperPath = downloadWrapper(version = version, extension = ".bat").apply { setReadExecPermissions() }
         terminal.println("Download complete.")
 
-        if (bashWrapperPath.exists() && newBashWrapperPath.readText() == bashWrapperPath.readText() &&
-            batWrapperPath.exists() && newBatWrapperPath.readText() == batWrapperPath.readText()) {
+        val (targetShPath = sh, targetBatPath = bat) = targetWrappers
+        if ((targetShPath == null || targetShPath.isUpToDate(newBashWrapperPath)) &&
+            (targetBatPath == null || targetBatPath.isUpToDate(newBatWrapperPath))
+        ) {
             terminal.println("The Kotlin Toolchain is already in version $version, nothing to update")
             return
         }
@@ -133,15 +162,17 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
         val result = spanBuilder("New version first run").use {
             runKotlinToolchainVersionFirstRun(newBatWrapperPath, newBashWrapperPath)
         }
-        if (result.exitCode != 0) {
+        if (result.exitCode.value != 0) {
             userReadableError("Couldn't run the new Kotlin Toolchain version. Please check the errors above.")
         }
 
         // Replacing a bash script while it's running is possible. We use move commands to ensure the physical file on
         // disk is not modified, thus we can write a new physical file to the old location. Bash will keep loading the
         // old file incrementally from the old physical file using its old file descriptor, which is good.
-        spanBuilder("Replace 'kotlin' script (bash)").use {
-            copyAndReplaceSafely(source = newBashWrapperPath, target = bashWrapperPath)
+        if (targetShPath != null) {
+            spanBuilder("Replace 'kotlin' script (bash)").use {
+                copyAndReplaceSafely(source = newBashWrapperPath, target = targetShPath)
+            }
         }
 
         // Batch files are different. When running, cmd.exe reloads the file after each command and tries to resume at
@@ -149,54 +180,59 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
         // this code completes, it will resume in the new wrapper code. If the new script is shorter, cmd.exe will just
         // stop and the command completes normally. If the new script is longer, then cmd.exe will likely resume in the
         // middle of a command in the middle of the script, which will fail miserably.
-        // Even with atomic moves, the new file is reloaded, so in this case we have to spawn a process that will
-        // replace the old wrapper after the update command (and the current wrapper) finished executing.
-
-        // The offset of the exit command is where the script would normally resume (given the characters we use in our
-        // scripts, the UTF-8 byte offset should correspond to the character offset).
-        val runningWrapperResumeOffset = runningWrapper.readText().lastIndexOf("exit /B %ERRORLEVEL%")
-        val batUpdateInPlaceWouldBreak = batWrapperPath.exists()
-                && batWrapperPath.isSameFileAs(runningWrapper)
-                && newBatWrapperPath.fileSize() > runningWrapperResumeOffset
-        spanBuilder("Replace 'kotlin.bat' script").use { span ->
-            if (batUpdateInPlaceWouldBreak) {
-                copyAndReplaceLaterWindows(source = newBatWrapperPath, target = batWrapperPath)
-                span.addEvent("kotlin.bat script copy scheduled for after JVM shutdown")
-            } else {
-                copyAndReplaceSafely(source = newBatWrapperPath, target = batWrapperPath)
+        // Worse now: since the addition of 'call :exitWithErrorLevel' after the launch command, the running script will
+        // always try to go to this label in the replaced file, so no matter the length, it will scan for this label. If
+        // it doesn't find it, it will crash. If it does find it, it will run some new code that we don't want.
+        // Because of this, we can never replace the running .bat script in place anymore. Even with atomic moves, the
+        // new file is reloaded, so we have to spawn a process that will replace the old wrapper after the update
+        // command (and the current wrapper) finished executing.
+        if (targetBatPath != null) {
+            val batUpdateInPlaceWouldBreak = targetBatPath.exists() && targetBatPath.isSameFileAs(runningWrapper)
+            spanBuilder("Replace 'kotlin.bat' script").use { span ->
+                if (batUpdateInPlaceWouldBreak) {
+                    copyAndReplaceLaterWindows(source = newBatWrapperPath, target = targetBatPath)
+                    span.addEvent("kotlin.bat script copy scheduled for after JVM shutdown")
+                } else {
+                    copyAndReplaceSafely(source = newBatWrapperPath, target = targetBatPath)
+                }
             }
         }
         terminal.success("Update successful")
     }
 
-    private fun checkNotDirectories(vararg wrapperPaths: Path) {
-        val clashingDirs = wrapperPaths.filter { it.exists() && it.isDirectory() }
+    private fun Path.isUpToDate(newWrapper: Path): Boolean = exists() && newWrapper.readText() == readText()
+
+    private suspend fun inferTarget(): UpdateTarget = when (val context = findCliContext()) {
+        // Maybe the 'create' flag should be replaced with a `kotlin init wrapper` command instead to avoid confusion
+        is GlobalCliContext -> if (create) UpdateTarget.InTargetDir(Path(".")) else UpdateTarget.Self
+        is ProjectCliContext -> UpdateTarget.InTargetDir(context.projectRoot.path)
+    }
+
+    private fun checkNotDirectories(wrappers: Wrappers) {
+        val clashingDirs = listOfNotNull(wrappers.sh, wrappers.bat).filter { it.exists() && it.isDirectory() }
         if (clashingDirs.isNotEmpty()) {
-            userReadableError("Kotlin wrapper scripts cannot be updated because a directory with a conflicting name exists: " +
-                    clashingDirs.first().normalize().absolutePathString()
+            userReadableError(
+                "Kotlin wrapper scripts cannot be updated because a directory with a conflicting name exists: " +
+                        clashingDirs.first().normalize().absolutePathString()
             )
         }
     }
 
-    private fun confirmCreateIfMissingWrappers(vararg wrapperPaths: Path) {
+    private fun confirmCreateIfMissingWrappers(updateTarget: UpdateTarget.InTargetDir, wrappers: Wrappers) {
+        val wrapperPaths = listOfNotNull(wrappers.sh, wrappers.bat)
         val missingScripts = wrapperPaths.filterNot { it.exists() }
         if (missingScripts.isEmpty()) {
             return
         }
-        val targetDirRef = targetDir.pathString.takeIf { it != "." } ?: "the current directory"
+        val targetDirRef = updateTarget.targetDirPath.pathString.takeIf { it != "." } ?: "the current directory"
         val prompt = if (missingScripts.size == wrapperPaths.size) {
-            "Kotlin wrappers were not found in $targetDirRef.\nWould you like to create them from scratch? (Y/n)"
+            "Kotlin wrappers were not found in $targetDirRef.\nWould you like to create them from scratch?"
         } else {
-            "A Kotlin wrapper is missing: ${missingScripts.first().normalize().absolutePathString()}.\nUpdating will create it. Would you like to continue? (Y/n)"
+            "A Kotlin wrapper is missing: ${missingScripts.first().normalize().absolutePathString()}.\n" +
+                    "Updating will create it. Would you like to continue?"
         }
-        val answer = terminal.prompt(
-            prompt = prompt,
-            default = "y",
-            showChoices = false,
-            showDefault = false,
-            choices = listOf("y", "Y", "n", "N"),
-        )
-        if (answer?.lowercase() != "y") {
+        val answer = terminal.promptBoolean(question = prompt, default = true)
+        if (answer != true) {
             terminal.println("Update aborted.")
             exitProcess(0)
         }
@@ -205,6 +241,19 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
     private suspend fun DesiredVersion.resolve() = when (this) {
         is DesiredVersion.Latest -> getLatestVersion(includeDevVersions = includeDevVersions)
         is DesiredVersion.SpecificVersion -> version
+    }
+
+    private fun UpdateTarget.wrappers(): Wrappers = when (this) {
+        is UpdateTarget.InTargetDir -> Wrappers(
+            sh = targetDirPath.resolve("kotlin"),
+            bat = targetDirPath.resolve("kotlin.bat"),
+        )
+        UpdateTarget.Self -> Wrappers(
+            sh = runningWrapper.takeIf { it.name == "kotlin" }
+                ?: runningWrapper.resolveSibling("kotlin").takeIf { create || it.exists() },
+            bat = runningWrapper.takeIf { it.extension == "bat" }
+                ?: runningWrapper.resolveSibling("kotlin.bat").takeIf { create || it.exists() },
+        )
     }
 
     private suspend fun getLatestVersion(includeDevVersions: Boolean): String =
@@ -233,11 +282,13 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
     private suspend fun downloadWrapper(version: String, extension: String): Path = try {
         spanBuilder("Download wrapper script (kotlin$extension)").use {
             val url = "$repository/org/jetbrains/kotlin/kotlin-cli/$version/kotlin-cli-$version-wrapper$extension"
-            Downloader.downloadFileToCacheLocation(
-                url = url,
-                userCacheRoot = commonOptions.sharedCachesRoot,
-                infoLog = false,
-            )
+            standaloneOperationProgressWidget(terminal) {
+                Downloader.downloadFileToCacheLocation(
+                    url = url,
+                    userCacheRoot = commonOptions.sharedCachesRoot,
+                    infoLog = false,
+                )
+            }
         }
     } catch (e: Exception) {
         userReadableError("Couldn't fetch Kotlin wrapper script version $version:\n$e")
@@ -319,7 +370,7 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
         // If some cleanup at the end of the update command takes unusually long, we don't want to risk a race and try
         // to replace kotlin.bat while it's still running. For this reason, we try to schedule this external process as
         // close as possible to the termination of the update command's JVM, which is why we do it in a shutdown hook.
-        Runtime.getRuntime().addShutdownHook(Thread {
+        runOnJvmShutdown {
             startLongLivedProcess(
                 // The 'ping' here is used to sleep 1 second.
                 // The 'timeout' command only works in interactive consoles (thus fails in our case); 'ping' is reliable.
@@ -327,7 +378,7 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
                 // file lookup, and also might be mapped to ::1 (IPv6) which might make ping fail or behave differently.
                 command = listOf("cmd", "/c", "ping -n 2 127.0.0.1 & copy /y ${source.absolute().quotedForCmd()} ${target.absolute().quotedForCmd()}")
             )
-        })
+        }
     }
 
     private fun Path.quotedForCmd(): String {
@@ -335,6 +386,9 @@ internal class UpdateCommand : AmperSubcommand(name = "update") {
         return if (pathString.contains(' ')) "\"$pathString\"" else pathString
     }
 }
+
+private val KOTLIN_CLI_DOWNLOAD_ROOT_URL = CustomizableUrl(
+    "https://packages.jetbrains.team/maven/p/amper/amper", "KOTLIN_CLI_DOWNLOAD_ROOT").url
 
 private val xmlVersionElementRegex = Regex("<version>(.+?)</version>")
 

@@ -10,4 +10,6 @@ dependencies:
   - ../shared
 
 settings:
+  android:
+    applicationId: com.example.app
   junit: junit-4

@@ -1,0 +1,6 @@
+product: android/app
+
+settings:
+  android:
+    applicationId: com.example.app
+    compileSdk: 37

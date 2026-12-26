@@ -7,22 +7,26 @@ package org.jetbrains.amper.frontend.dr.resolver
 import org.jetbrains.amper.dependency.resolution.DependencyNode
 import org.jetbrains.amper.dependency.resolution.MavenDependencyNode
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
+import org.jetbrains.amper.dependency.resolution.diagnostics.DependencyResolutionDiagnostics
+import org.jetbrains.amper.dependency.resolution.diagnostics.PlatformsAreNotSupported
 import org.jetbrains.amper.dependency.resolution.diagnostics.Severity
+import org.jetbrains.amper.dependency.resolution.distinctBfsSequence
 import org.jetbrains.amper.dependency.resolution.group
 import org.jetbrains.amper.dependency.resolution.module
 import org.jetbrains.amper.dependency.resolution.orUnspecified
 import org.jetbrains.amper.dependency.resolution.version
 import org.jetbrains.amper.frontend.dr.resolver.diagnostics.collectBuildProblems
 import org.jetbrains.amper.frontend.dr.resolver.diagnostics.reporters.DependencyBuildProblem
+import org.jetbrains.amper.frontend.dr.resolver.diagnostics.reporters.isTransitiveFor
 import org.jetbrains.amper.frontend.dr.resolver.diagnostics.reporters.ModuleDependencyWithOverriddenVersion
-import org.jetbrains.amper.frontend.messages.computeRange
 import org.jetbrains.amper.frontend.schema.DefaultVersions
 import org.jetbrains.amper.problems.reporting.BuildProblem
 import org.jetbrains.amper.problems.reporting.CollectingProblemReporter
-import org.jetbrains.amper.problems.reporting.FileWithRangesBuildProblemSource
+import org.jetbrains.amper.problems.reporting.FileWithRangeBuildProblemSource
 import org.jetbrains.amper.problems.reporting.Level
-import org.jetbrains.amper.problems.reporting.LineAndColumn
-import org.jetbrains.amper.problems.reporting.LineAndColumnRange
+import org.jetbrains.amper.problems.reporting.Position
+import org.jetbrains.amper.problems.reporting.SourceRange
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInfo
 import org.junit.jupiter.api.assertInstanceOf
@@ -39,6 +43,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+@Tag("gold-file")
 class DiagnosticsTest : AbstractDependencyInsightsTest() {
 
     override val testGoldenFilesRoot: Path
@@ -478,17 +483,149 @@ class DiagnosticsTest : AbstractDependencyInsightsTest() {
             "Expected override on Kotlin stdlib dependency, but got it on ${buildProblem.dependencyNode.key.name}"
         )
         val source = buildProblem.source
-        assertInstanceOf<FileWithRangesBuildProblemSource>(source)
+        assertInstanceOf<FileWithRangeBuildProblemSource>(source)
         assertEquals(
-            expected = LineAndColumnRange(
-                LineAndColumn(7, 14),
-                LineAndColumn(7, 20),
+            expected = SourceRange(
+                Position(line = 10, column = 13),
+                Position(line = 10, column = 18),
             ),
-            actual = source.computeRange(),
+            actual = source.range,
             message = "Unexpected source range for build problem. The Kotlin version value should be highlighted."
         )
     }
 
+
+    @Test
+    fun `exclusion hint for transitive dependency with unsupported capabilities`() = runModuleDependenciesTest {
+        val buildProblem = unsupportedCapabilitiesProblems(module = "transitive").single()
+
+        assertTrue(buildProblem.isTransitive, "Dependency org.apache.groovy:groovy is expected to be transitive")
+        assertContains(
+            buildProblem.message,
+            """
+                If `org.apache.groovy:groovy` is not needed, it could be excluded from the module dependencies:
+                settings:
+                  internal:
+                    excludeDependencies:
+                      - org.apache.groovy:groovy
+            """.trimIndent()
+        )
+    }
+
+    @Test
+    fun `no exclusion hint for direct dependency with unsupported capabilities`() = runModuleDependenciesTest {
+        val buildProblem = unsupportedCapabilitiesProblems(module = "direct").single()
+
+        assertFalse(buildProblem.isTransitive, "Dependency org.apache.groovy:groovy is expected to be direct")
+        assertEquals(
+            "The library org.apache.groovy:groovy:5.0.3 cannot be used for jvm: " +
+                    "its matching variants declare capabilities, which is not supported yet (KTC-5532)",
+            buildProblem.message,
+        )
+    }
+
+    private suspend fun unsupportedCapabilitiesProblems(module: String): List<DependencyBuildProblem> {
+        val aom = getTestProjectModel("jvm-unsupported-capabilities", testDataRoot)
+        val deps = doTest(
+            aom,
+            ideSyncTestResolutionInput,
+            verifyMessages = false,
+            module = module,
+            filter = ideSyncModuleResolutionFilter.copy(scope = ResolutionScope.COMPILE),
+        )
+
+        val diagnosticsReporter = CollectingProblemReporter()
+        collectBuildProblems(deps, diagnosticsReporter, Level.Error)
+
+        return diagnosticsReporter.problems
+            .filterIsInstance<DependencyBuildProblem>()
+            .filter { it.errorMessage.id == DependencyResolutionDiagnostics.UnsupportedCapabilities.id }
+            .distinctBy { it.message }
+    }
+
+    @Test
+    fun `JVM-only library declared directly in a native module is reported as an error`() = runModuleDependenciesTest {
+        val buildProblem = unsupportedPlatformsProblems(resolveNativeJvmOnlyDependencies(module = "direct")).single()
+
+        assertFalse(buildProblem.isTransitive, "Dependency org.jetbrains.kotlin:kotlin-reflect is expected to be direct")
+        assertEquals(Level.Error, buildProblem.level)
+        assertEquals(
+            """
+                Platform macosArm64 is not supported by the library org.jetbrains.kotlin:kotlin-reflect:1.9.23
+                Supported platforms: [android, jvm]
+            """.trimIndent(),
+            buildProblem.message,
+        )
+    }
+
+    @Test
+    fun `JVM-only library reached transitively in a native module is not reported`() = runModuleDependenciesTest {
+        val deps = resolveNativeJvmOnlyDependencies(module = "transitive")
+
+        assertEquals(
+            jvmOnlyLibraryMessageIds,
+            deps.distinctBfsSequence()
+                .filterIsInstance<MavenDependencyNode>()
+                .flatMap { it.dependency.messages }
+                .map { it.id }
+                .filter { it in jvmOnlyLibraryMessageIds }
+                .toSet(),
+            "Both JVM-only transitive dependencies of kotest-framework-engine are expected to have problems",
+        )
+        assertEquals([], unsupportedPlatformsProblems(deps).map { it.message })
+    }
+
+    @Test
+    fun `JVM-only library reached both directly and transitively is reported on the direct declaration only`() =
+        runModuleDependenciesTest {
+            val buildProblems = unsupportedPlatformsProblems(resolveNativeJvmOnlyDependencies(module = "both"))
+
+            assertTrue(buildProblems.isNotEmpty(), "Direct org.jetbrains.kotlin:kotlin-reflect is expected to be reported")
+            buildProblems.forEach {
+                assertFalse(it.isTransitive, "Only the direct dependency is expected to be reported: ${it.message}")
+                assertEquals(Level.Error, it.level, "Unexpected level of the problem: ${it.message}")
+            }
+        }
+
+    @Test
+    fun `platform-specific module of a directly declared KMP library is not transitive`() = runModuleDependenciesTest {
+        val deps = resolveNativeJvmOnlyDependencies(module = "transitive")
+
+        val platformSpecificNodes = deps.distinctBfsSequence()
+            .filter { it.isMavenDependency("io.kotest", "kotest-framework-engine-linuxarm64") }
+            .toList()
+        assertTrue(platformSpecificNodes.isNotEmpty(), "kotest-framework-engine-linuxarm64 is expected in the graph")
+        platformSpecificNodes.forEach { node ->
+            assertTrue(node.fragmentDependencies.isNotEmpty(), "$node is expected to be reached from a module")
+            node.fragmentDependencies.forEach {
+                assertFalse(node.isTransitiveFor(it), "$node is expected to be direct for $it")
+            }
+        }
+    }
+
+    private val jvmOnlyLibraryMessageIds =
+        setOf(PlatformsAreNotSupported.ID, DependencyResolutionDiagnostics.DependencyIsNotMultiplatform.id)
+
+    private suspend fun resolveNativeJvmOnlyDependencies(module: String): DependencyNode = doTest(
+        getTestProjectModel("native-jvm-only-dependencies", testDataRoot),
+        ideSyncTestResolutionInput,
+        verifyMessages = false,
+        module = module,
+        filter = ideSyncModuleResolutionFilter.copy(scope = ResolutionScope.COMPILE),
+    )
+
+    /**
+     * @return the reported problems of the JVM-only libraries in the given graph, at any level
+     */
+    private fun unsupportedPlatformsProblems(deps: DependencyNode): List<DependencyBuildProblem> {
+        val diagnosticsReporter = CollectingProblemReporter()
+        collectBuildProblems(deps, diagnosticsReporter, Level.WeakWarning)
+
+        return diagnosticsReporter.problems
+            .filterIsInstance<DependencyBuildProblem>()
+            .filter { it.errorMessage.id in jvmOnlyLibraryMessageIds }
+            .distinctBy { it.message }
+    }
 
     @OptIn(ExperimentalContracts::class)
     internal fun DependencyNode.isMavenDependency(group: String, module: String): Boolean {

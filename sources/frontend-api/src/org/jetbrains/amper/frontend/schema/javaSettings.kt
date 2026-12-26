@@ -8,13 +8,14 @@ import org.jetbrains.amper.frontend.SchemaEnum
 import org.jetbrains.amper.frontend.api.CanBeReferenced
 import org.jetbrains.amper.frontend.api.KnownIntValues
 import org.jetbrains.amper.frontend.api.Misnomers
+import org.jetbrains.amper.frontend.api.NotBlank
 import org.jetbrains.amper.frontend.api.PlatformAgnostic
 import org.jetbrains.amper.frontend.api.ProductTypeSpecific
 import org.jetbrains.amper.frontend.api.SchemaDoc
 import org.jetbrains.amper.frontend.api.SchemaNode
 import org.jetbrains.amper.frontend.api.StringSemantics
-import org.jetbrains.amper.frontend.api.TraceableEnum
 import org.jetbrains.amper.frontend.api.TraceableString
+import org.jetbrains.amper.frontend.api.TraceableValue
 import org.jetbrains.amper.frontend.types.SchemaType.StringType.Semantics
 import org.jetbrains.amper.frontend.userGuideUrl
 
@@ -80,6 +81,7 @@ class JvmSettings : SchemaNode() {
     @SchemaDoc("(Only for `jvm/app` [product type]($userGuideUrl/product-types)). The fully-qualified name of the class used to run the application")
     @ProductTypeSpecific(ProductType.JVM_APP)
     @StringSemantics(Semantics.JvmMainClass)
+    @NotBlank
     val mainClass by nullableValue<String>()
 
     @PlatformAgnostic
@@ -115,7 +117,7 @@ class JdkSettings : SchemaNode() {
     // We use null to mean "all distributions" here because of our current merging rules.
     // If we used a list, the user would not be able to override the list because lists are simply merged.
     // This would defeat the whole purpose of this 'distributions' property, which is to allow limiting the list.
-    val distributions by value<List<TraceableEnum<JvmDistribution>>?>(default = null) // all distributions are allowed by default
+    val distributions by value<List<TraceableValue<JvmDistribution>>?>(default = null) // all distributions are allowed by default
 
     @PlatformAgnostic
     @Misnomers("javaHome", "provisioning")

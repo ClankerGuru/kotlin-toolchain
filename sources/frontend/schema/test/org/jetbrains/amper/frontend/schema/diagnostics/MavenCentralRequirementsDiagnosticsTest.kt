@@ -6,9 +6,11 @@ package org.jetbrains.amper.frontend.schema.diagnostics
 
 import org.jetbrains.amper.frontend.helpers.FrontendTestCaseBase
 import org.jetbrains.amper.frontend.helpers.diagnosticsTest
+import org.junit.jupiter.api.Tag
 import kotlin.io.path.Path
 import kotlin.test.Test
 
+@Tag("gold-file")
 class MavenCentralRequirementsDiagnosticsTest : FrontendTestCaseBase(Path("testResources/diagnostics/maven-central")) {
 
     @Test
@@ -22,7 +24,17 @@ class MavenCentralRequirementsDiagnosticsTest : FrontendTestCaseBase(Path("testR
     }
 
     @Test
+    fun `signing disabled explicitly`() {
+        diagnosticsTest(caseName = "signing-false-explicit")
+    }
+
+    @Test
     fun `explicit checksums list missing required`() {
         diagnosticsTest(caseName = "overridden-checksums-missing-required")
+    }
+
+    @Test
+    fun `module description not required if pom description is set`() {
+        diagnosticsTest(caseName = "pom-description-set")
     }
 }

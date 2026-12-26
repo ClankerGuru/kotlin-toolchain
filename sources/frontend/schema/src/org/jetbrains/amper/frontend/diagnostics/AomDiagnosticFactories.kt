@@ -6,24 +6,32 @@ package org.jetbrains.amper.frontend.diagnostics
 
 val AomModelDiagnosticFactories: List<AomModelDiagnosticFactory> = listOf(
     JvmReleaseLowerThanDependencies,
+    LocalSwiftPackageOutsideProjectFactory,
     ModuleDependencyLoopFactory,
     PublishingSettingsMissingInDependencies,
     ComposeHotReloadVersionConflictFactory,
 )
 
 val AomSingleModuleDiagnosticFactories: List<AomSingleModuleDiagnosticFactory> = listOf(
+    AndroidApplicationIdMissingFactory,
+    AndroidSettingsCannotBeNullFactory,
     AndroidVersionShouldBeAtLeastMinSdkFactory,
+    ApplePlatformsKotlinSupportFactory,
     ComposeVersionWithDisabledCompose,
     JavaIncrementalCompilationRequiresJava21Factory,
     JdkDistributionRequiresLicenseFactory,
-    JUnitRequiresHigherJdkVersionFactory,
     KotlinIncrementalCompilationMayBehaveIncorrectlyFactory,
-    KotlinVersionDoesNotSupportJdkFactory,
+    KotlinVersionDoesNotSupportJvmTargetFactory,
+    KtorOpenApiSupportDiagnosticFactory,
+    KtorOpenApiWithDisabledKtorFactory,
+    LocalSwiftPackageInRemotePublicationFactory,
     SerializationVersionWithDisabledSerialization,
     SigningEnabledWithoutPropertiesFileFactory,
     KeystorePropertiesDoesNotContainKeyFactory,
+    KlibsIoNotificationCheckingFactory,
     MandatoryFieldInPropertiesFileMustBePresentFactory,
     MavenCentralRequirementsCheckingFactory,
     KeystoreMustExistFactory,
     ModuleDependencyDoesntHaveNeededPlatformsFactory,
+    SwiftPMDependencyInNonApplePlatformFactory,
 )

@@ -15,9 +15,13 @@ import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.dependency.resolution.DependencyNode
 import org.jetbrains.amper.dependency.resolution.ResolutionPlatform
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
+import org.jetbrains.amper.dependency.resolution.dependencyPaths
+import org.jetbrains.amper.dependency.resolution.kmpResourcesPaths
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.ExecutionPool
 import org.jetbrains.amper.engine.Task
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.DefaultScopedNotation
 import org.jetbrains.amper.frontend.Platform
@@ -36,6 +40,7 @@ import org.jetbrains.amper.maven.publish.PublicationCoordinatesOverride
 import org.jetbrains.amper.maven.publish.PublicationCoordinatesOverrides
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.serialization.paths.SerializablePath
+import org.jetbrains.amper.stdlib.collections.joinToString
 import org.jetbrains.amper.tasks.CommonTaskUtils.userReadableList
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
@@ -94,8 +99,10 @@ class ResolveExternalDependenciesTask(
     private val platform: Platform,
     private val isTest: Boolean,
     private val moduleDependencies: ModuleDependencies,
-    override val taskName: TaskName,
-) : Task {
+    override val taskName: Name,
+) : Task<ResolveExternalDependenciesTask.Result> {
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
 
     private val mavenResolver by lazy {
         CliReportingMavenResolver(userCacheRoot, incrementalCache)
@@ -112,9 +119,7 @@ class ResolveExternalDependenciesTask(
     )
 
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(
-        dependenciesResult: List<TaskResult>,
-    ): TaskResult {
+    override suspend fun run(): Result {
         // order in compileDependencies is important (classpath is generally (and unfortunately!) order-dependent),
         // but the current implementation requires a full review of it
 
@@ -144,10 +149,20 @@ class ResolveExternalDependenciesTask(
 
     @Serializable
     class Result(
-        val compileClasspath: List<SerializablePath>,
-        val runtimeClasspath: List<SerializablePath>,
+        override val compileClasspath: List<SerializablePath>,
+        override val runtimeClasspath: List<SerializablePath>,
         val coordinateOverridesForPublishing: PublicationCoordinatesOverrides,
-    ) : TaskResult
+        /**
+         * Archives with KMP resources of the resolved external dependencies.
+         *
+         * They are published for native, JS, and Wasm targets only
+         * and are meant to be unpacked into an application bundle rather than being on a classpath.
+         * (resources of JVM and Android targets are packed into the main artifact and thus come on a classpath)
+         */
+        val kmpResourcesArchives: List<SerializablePath> = emptyList(),
+    ) : TaskResult, ClasspathProvider {
+        override val classpathElementType: ClasspathElementType = ClasspathElementType.ExternalMavenDependencies
+    }
 
     companion object {
         private val logger = LoggerFactory.getLogger(ResolveExternalDependenciesTask::class.java)
@@ -228,6 +243,13 @@ class ResolveExternalDependenciesTask(
                             val compileClasspath = compileDependenciesRootNode.dependencyPaths()
                             val runtimeClasspath = runtimeDependenciesRootNode?.dependencyPaths() ?: emptyList()
 
+                            // Resources are a runtime concern:
+                            // they are taken from the RUNTIME graph if there is one
+                            // and from the COMPILE graph otherwise
+                            // (since native has no runtime graph and its COMPILE graph is already transitive).
+                            val kmpResourcesArchives = (runtimeDependenciesRootNode ?: compileDependenciesRootNode)
+                                .kmpResourcesPaths()
+
                             val publicationCoordsOverrides = getPublicationCoordinatesOverrides(
                                 platform = resolutionPlatform.toPlatform(),
                                 compileDependenciesRootNode = compileDependenciesRootNode,
@@ -235,13 +257,14 @@ class ResolveExternalDependenciesTask(
                             )
 
                             ResultWithSerializable(
-                                outputFiles = (compileClasspath + runtimeClasspath).toSet().sorted(),
+                                outputFiles = (compileClasspath + runtimeClasspath + kmpResourcesArchives).toSet().sorted(),
                                 // We reuse the task Result class here because it has exactly the fields we need.
                                 // If types must diverge, we can always introduce a new Result class for this.
                                 outputValue = Result(
                                     compileClasspath = compileClasspath,
                                     runtimeClasspath = runtimeClasspath,
                                     coordinateOverridesForPublishing = publicationCoordsOverrides,
+                                    kmpResourcesArchives = kmpResourcesArchives,
                                 ),
                                 expirationTime = expirationTime,
                             )
@@ -328,4 +351,10 @@ class ResolveExternalDependenciesTask(
                 }
             }
     }
+
+    class Name(compilation: Compilation) : CompilationTaskName<Result>(
+        compilation = compilation,
+        internalName = "resolveDependencies",
+        operationMoniker = "resolving external dependencies",
+    )
 }

@@ -7,14 +7,21 @@ package org.jetbrains.amper.tasks.android
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.core.extract.extractFileToLocation
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.ExecutionPool
 import org.jetbrains.amper.engine.Task
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.tasks.ClasspathElementType
 import org.jetbrains.amper.tasks.ClasspathProvider
 import org.jetbrains.amper.tasks.ResolveExternalDependenciesTask
 import org.jetbrains.amper.tasks.TaskResult
+import org.slf4j.LoggerFactory
 import java.nio.file.Path
 import kotlin.io.path.div
 import kotlin.io.path.extension
@@ -23,16 +30,20 @@ import kotlin.io.path.isRegularFile
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
 
-class TransformAarExternalDependenciesTask(
-    override val taskName: TaskName,
+internal class TransformAarExternalDependenciesTask(
+    override val taskName: Name,
     private val incrementalCache: IncrementalCache,
-) : Task {
+    private val externalDependencies: TaskDependency<ResolveExternalDependenciesTask.Result>,
+) : Task<TransformAarExternalDependenciesTask.Result> {
+
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
+
+    private val logger = LoggerFactory.getLogger(javaClass)
+
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        val resolvedAndroidDependencies = dependenciesResult
-            .filterIsInstance<ResolveExternalDependenciesTask.Result>()
-            .map { it.compileClasspath + it.runtimeClasspath }
-            .flatten()
+    override suspend fun run(): Result {
+        val resolvedAndroidDependencies = externalDependencies.result.let { it.compileClasspath + it.runtimeClasspath }
 
         val executionResult = incrementalCache.execute(
             key = taskName.id.value,
@@ -40,7 +51,7 @@ class TransformAarExternalDependenciesTask(
             inputFiles = resolvedAndroidDependencies,
         ) {
             if (resolvedAndroidDependencies.isNotEmpty()) {
-                logger.info("Transforming AAR external dependencies...")
+                logger.infoNoConsole("Transforming AAR external dependencies...")
             }
             val outputs = resolvedAndroidDependencies.extractAars().flatMap(::extractedAarClasspathJars)
             IncrementalCache.ExecutionResult(outputs, emptyMap())
@@ -48,10 +59,18 @@ class TransformAarExternalDependenciesTask(
         return Result(executionResult.outputFiles, executionResult.outputFiles)
     }
 
-    class Result(
+    internal class Result(
         override val compileClasspath: List<Path>,
         override val runtimeClasspath: List<Path>,
-    ) : TaskResult, ClasspathProvider
+    ) : TaskResult, ClasspathProvider {
+        override val classpathElementType: ClasspathElementType = ClasspathElementType.TransformedDependencies
+    }
+
+    class Name(compilation: Compilation) : CompilationTaskName<Result>(
+        compilation = compilation,
+        internalName = "transformDependencies",
+        operationMoniker = "transforming external dependencies",
+    )
 }
 
 internal fun extractedAarClasspathJars(extractedAar: Path): List<Path> = buildList {

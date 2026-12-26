@@ -4,40 +4,39 @@
 
 package org.jetbrains.amper.tasks.jvm
 
-import com.github.ajalt.mordant.terminal.Terminal
 import org.apache.maven.artifact.versioning.ComparableVersion
 import org.jetbrains.amper.ProcessRunner
 import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
 import org.jetbrains.amper.cli.context.AmperProjectTempRoot
+import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.core.downloader.Downloader
 import org.jetbrains.amper.dependency.resolution.MavenRepository
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.engine.TestTask
+import org.jetbrains.amper.engine.result
+import org.jetbrains.amper.events.sink.operationEventScope
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
-import org.jetbrains.amper.frontend.testJdkSettings
 import org.jetbrains.amper.incrementalcache.IncrementalCache
-import org.jetbrains.amper.jdk.provisioning.JdkProvider
-import org.jetbrains.amper.jvm.getJdkOrUserError
 import org.jetbrains.amper.processes.ArgsMode
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
+import org.jetbrains.amper.stdlib.collections.joinToString
 import org.jetbrains.amper.stdlib.io.path.clean
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.JvmTestRunSettings
 import org.jetbrains.amper.tasks.TaskOutputRoot
-import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.TestResultsFormat
 import org.jetbrains.amper.tasks.maven.MavenPhaseResult
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.test.FilterMode
-import org.jetbrains.amper.test.PrettyRenderer
-import org.jetbrains.amper.test.TeamCityRenderer
 import org.jetbrains.amper.test.TestFilter
 import org.jetbrains.amper.test.wildcardsToRegex
 import org.jetbrains.amper.util.BuildType
@@ -55,21 +54,23 @@ import kotlin.io.path.pathString
  */
 private val FirstJUnitPlatformVersionWithDeprecatedVintageEngine = ComparableVersion("6.0.0")
 
-class JvmTestTask(
+class JvmTestTask internal constructor(
     private val userCacheRoot: AmperUserCacheRoot,
     private val taskOutputRoot: TaskOutputRoot,
     private val tempRoot: AmperProjectTempRoot,
     private val buildOutputRoot: AmperBuildOutputRoot,
-    private val terminal: Terminal,
     private val runSettings: JvmTestRunSettings,
     private val incrementalCache: IncrementalCache,
-    private val jdkProvider: JdkProvider,
     override val module: AmperModule,
-    override val taskName: TaskName,
+    override val taskName: Name,
     override val platform: Platform = Platform.JVM,
     override val buildType: BuildType? = null,
     private val processRunner: ProcessRunner,
-): TestTask {
+    private val compile: TaskDependency<JvmCompileTask.Result>,
+    private val runtimeClasspath: TaskDependency<JvmRuntimeClasspathTask.Result>,
+    private val jdkDependency: TaskDependency<ProvideJdkTask.Result>,
+    private val mavenPhaseResults: List<TaskDependency<MavenPhaseResult>>,
+): TestTask<EmptyTaskResult> {
 
     init {
         require(platform == Platform.JVM || platform == Platform.ANDROID) {
@@ -80,7 +81,7 @@ class JvmTestTask(
     private val logger = LoggerFactory.getLogger(javaClass)
 
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
+    override suspend fun run(): EmptyTaskResult {
         val jvmTestSettings = module.leafFragments.single { it.platform == platform && it.isTest }.settings.jvm.test
         // https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/1.10.1/junit-platform-console-standalone-1.10.1.jar
         val junitConsoleUrl = Downloader.getUriForMavenArtifact(
@@ -92,25 +93,26 @@ class JvmTestTask(
         ).toString()
 
         // test task depends on compile test task
-        val compileTask = dependenciesResult.filterIsInstance<JvmCompileTask.Result>().singleOrNull()
-            ?: error("${JvmCompileTask::class.simpleName} result is not found in dependencies")
+        val compileTask = compile.result
         if (compileTask.classesOutputRoots.all { it.listDirectoryEntries().isEmpty() }) {
-            logger.warn("No test classes, skipping test execution for module '${module.userReadableName}'")
+            logger.debug("No test classes, skipping test execution for module '${module.userReadableName}'")
             return EmptyTaskResult
         }
 
         // test task depends on test jvm classpath task
-        val jvmRuntimeClasspathTask = dependenciesResult.filterIsInstance<JvmRuntimeClasspathTask.Result>().singleOrNull()
-            ?: error("${JvmRuntimeClasspathTask::class.simpleName} result is not found in dependencies")
+        val userTestRuntimeClasspath = runtimeClasspath.result.jvmRuntimeClasspath
 
-        val userTestRuntimeClasspath = jvmRuntimeClasspathTask.jvmRuntimeClasspath
-
-        val junitConsole = Downloader.downloadFileToCacheLocation(junitConsoleUrl, userCacheRoot)
+        val junitConsole = operationEventScope(
+            "downloading JUnit Console Launcher ${jvmTestSettings.junitPlatformVersion}",
+            sink = executionContext.eventSink,
+        ) {
+            Downloader.downloadFileToCacheLocation(junitConsoleUrl, userCacheRoot)
+        }
 
         // TODO use maven instead of packing this in the distribution?
         val amperJUnitListenersJars = extractJUnitListenersClasspath()
 
-        val jdk = jdkProvider.getJdkOrUserError(module.testJdkSettings)
+        val jdk = jdkDependency.result.jdk
 
         taskOutputRoot.path.clean()
 
@@ -119,20 +121,10 @@ class JvmTestTask(
 
         val junitArgs = buildList {
             add("--disable-banner")
-
-            // TODO I certainly want to have it here by default (too many real life errors when tests are skipped for a some reason)
-            //  but probably there should be an option to disable it
-            add("--fail-if-no-tests")
             add("--reports-dir=${reportsDir}")
 
-            val filterArguments = runSettings.testFilters.map { it.toJUnitArgument() }
-            addAll(filterArguments)
-            if (filterArguments.isEmpty() ||
-                filterArguments.any { it.startsWith("--include") || it.startsWith("--exclude") }) {
-                for (classesOutputRoot in compileTask.classesOutputRoots) {
-                    add("--scan-class-path=${classesOutputRoot}")
-                }
-            }
+            addAll(runSettings.testFilters.toJUnitSelectorAndFilterArgs(compileTask.classesOutputRoots))
+
             when (runSettings.testResultsFormat) {
                 TestResultsFormat.Pretty -> add("--details=summary") // disable default console tree output, just print the summary
                 TestResultsFormat.TeamCity -> add("--details=none") // TeamCity UI is the way to get the summary
@@ -161,9 +153,7 @@ class JvmTestTask(
             addAll(runSettings.userJvmArgs)
         }
 
-        val additionalJvmArgsFromMaven = dependenciesResult
-            .filterIsInstance<MavenPhaseResult>()
-            .flatMap { it.additionalTestJvmArgs }
+        val additionalJvmArgsFromMaven = mavenPhaseResults.flatMap { it.result.additionalTestJvmArgs }
         
         val finalJvmArgs = jvmArgs + additionalJvmArgsFromMaven
 
@@ -185,10 +175,6 @@ class JvmTestTask(
         // the project root is a somewhat safe choice.
         val workingDirectory = module.source.moduleDir
 
-        val environment = jvmTestSettings.extraEnvironment
-            .map { [k, v] -> k.value to v.value }
-            .toMap()
-
         return spanBuilder("junit-platform-console-standalone")
             .setAttribute("junit-platform-console-standalone", junitConsole.pathString)
             .setAttribute("working-dir", workingDirectory.pathString)
@@ -197,7 +183,7 @@ class JvmTestTask(
             .setListAttribute("jvm-args-from-maven", additionalJvmArgsFromMaven)
             .setListAttribute("junit-args", junitArgs)
             .use {
-                logger.info("Testing module '${module.userReadableName}' for platform '${platform.pretty}'...")
+                logger.infoNoConsole("Testing module '${module.userReadableName}' for platform '${platform.pretty}'...")
 
                 val result = processRunner.runJava(
                     jdk = jdk,
@@ -207,21 +193,21 @@ class JvmTestTask(
                     programArgs = listOf("execute") + junitArgs,
                     argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
                     jvmArgs = finalJvmArgs,
-                    environment = environment,
+                    configureEnvironment = {
+                        jvmTestSettings.extraEnvironment.forEach { [traceableKey, traceableValue] ->
+                            put(traceableKey.value, traceableValue.value)
+                        }
+                    },
                     outputMode = ProcessOutputMode.listen(StructuredJUnitProcessOutputListener(
-                        renderer = when (runSettings.testResultsFormat) {
-                            TestResultsFormat.Pretty -> PrettyRenderer(terminal)
-                            TestResultsFormat.TeamCity -> TeamCityRenderer(terminal)
-                        },
+                        eventSink = executionContext.eventSink,
                     )),
                 )
 
                 // TODO exit code from JUnit launcher should be carefully become some kind of exit code for entire Amper run
                 //  + one more interesting case: if we reported some failed tests to TeamCity, exit code of Amper should be 0,
                 //  since the build will be failed anyway and it'll just have one more useless build failure about exit code
-                if (result.exitCode != 0) {
-                    val meaning = if (result.exitCode == 2) " (no tests were discovered)" else ""
-                    userReadableError("JVM tests failed for module '${module.userReadableName}' with exit code ${result.exitCode}$meaning (see errors above)")
+                if (result.exitCode.value != 0) {
+                    userReadableError("JVM tests failed for module '${module.userReadableName}' with exit code ${result.exitCode} (see errors above)")
                 }
                 EmptyTaskResult
             }
@@ -252,27 +238,91 @@ class JvmTestTask(
         return result.outputFiles
     }
 
-    private fun TestFilter.toJUnitArgument(): String =
-        when (this) {
-            is TestFilter.SpecificTestInclude -> toJUnitSelectArgument()
-            is TestFilter.SuitePattern -> when (mode) {
-                FilterMode.Exclude -> "--exclude-classname=${pattern.slashToDollar().wildcardsToRegex()}"
-                FilterMode.Include -> when {
-                    "*" in pattern || "?" in pattern -> "--include-classname=${pattern.slashToDollar().wildcardsToRegex()}"
-                    // Note: using --select=nested-class:com.example.Enclosing/Nested as specified in the docs doesn't
-                    // work, but using the plain --select-class with a $ sign works fine...
-                    else -> "--select-class=${pattern.slashToDollar()}"
+    private fun List<TestFilter>.toJUnitSelectorAndFilterArgs(classpathRoots: List<Path>): List<String> {
+        val hasExactSelectors = any { it is TestFilter.SpecificTestInclude || it is TestFilter.SpecificSuiteInclude }
+        val hasMethodSelectors = any { it is TestFilter.SpecificTestInclude }
+        val hasIncludePatterns = any { it is TestFilter.SuitePattern && it.mode == FilterMode.Include }
+        val filterArguments = this@toJUnitSelectorAndFilterArgs.map {
+            it.toJUnitArgument(
+                // If there are explicit selectors, the class inclusion patterns would only filter stuff out of these
+                // selectors, but that's not the semantics of our command. We want explicit selectors and class pattern
+                // inclusions to be additive. Therefore, when there are both, we turn the selectors into filters, and
+                // then select the whole classpath with --scan-class-path (see below).
+                forceSelectorAsFilter = hasExactSelectors && hasIncludePatterns,
+                // If there are method selectors and class patterns filters, we will turn the method selectors into
+                // method name filters. Using both method filters and class filters will act as an AND, which means we
+                // will get the intersection instead of the union of the tests and classes (which is our command's
+                // semantics). To mitigate this, we turn the class filter into method filters (with * for the method
+                // name). Within one type of filter, the expressions are combined as OR, and we're fine.
+                forceMethodFilters = hasMethodSelectors && hasIncludePatterns,
+            )
+        }
+        return buildList {
+            addAll(filterArguments)
+            // The --include-*/--exclude-* arguments only narrow down the tests that were discovered, so we need to
+            // give JUnit something to discover in the first place. The --select-* arguments provide this selection,
+            // but if there are none, we need to scan the entire classpath for discovery.
+            if (filterArguments.none { it.startsWith("--select") }) {
+                for (classesOutputRoot in classpathRoots) {
+                    add("--scan-class-path=${classesOutputRoot}")
                 }
             }
         }
+    }
 
-    private fun TestFilter.SpecificTestInclude.toJUnitSelectArgument(): String {
+    private fun TestFilter.toJUnitArgument(
+        forceSelectorAsFilter: Boolean,
+        forceMethodFilters: Boolean,
+    ): String =
+        when (this) {
+            is TestFilter.SpecificTestInclude -> toJUnitSelectArgument(forceSelectorAsFilter)
+            is TestFilter.SpecificSuiteInclude -> if (forceSelectorAsFilter) {
+                if (forceMethodFilters) {
+                    "--include-methodname=${fullyQualifiedName.slashToDollar()}#.*"
+                } else {
+                    "--include-classname=${fullyQualifiedName.slashToDollar()}"
+                }
+            } else {
+                // Note: using --select=nested-class:com.example.Enclosing/Nested as specified in the docs doesn't
+                // work, but using the plain --select-class with a $ sign works fine...
+                "--select-class=${fullyQualifiedName.slashToDollar()}"
+            }
+            is TestFilter.SuitePattern -> when (mode) {
+                FilterMode.Include -> if (forceMethodFilters) {
+                    "--include-methodname=${pattern.slashToDollar().wildcardsToRegex()}#.*"
+                } else {
+                    "--include-classname=${pattern.slashToDollar().wildcardsToRegex()}"
+                }
+                FilterMode.Exclude -> "--exclude-classname=${pattern.slashToDollar().wildcardsToRegex()}"
+            }
+            is TestFilter.TagExpression -> when (mode) {
+                FilterMode.Include -> "--include-tag=$expression"
+                FilterMode.Exclude -> "--exclude-tag=$expression"
+            }
+        }
+
+    private fun TestFilter.SpecificTestInclude.toJUnitSelectArgument(forceSelectorAsFilter: Boolean): String {
         // Note: using --select=nested-method:com.example.Enclosing/Nested.myTest as specified in the docs doesn't
         // work, but using the plain --select-method with a $ sign to separate the nested class works fine...
         val nestedClassSuffix = if (nestedClassName != null) "$$nestedClassName" else ""
-        val paramsList = if (paramTypes != null) "(${paramTypes.joinToString(",")})" else ""
-        return "--select-method=$suiteFqn$nestedClassSuffix#$testName$paramsList"
+        val fqn = "$suiteFqn$nestedClassSuffix#$testName"
+        val paramsList = if (paramTypes != null) "(${paramTypes.joinToString(",") { it.slashToDollar() }})" else ""
+        return if (forceSelectorAsFilter) {
+            // the include filter doesn't support parameters
+            if (paramsList.isNotEmpty()) {
+                logger.warn("Parameter list is ignored when mixing an exact test filter with a class pattern: $fqn")
+            }
+            "--include-methodname=$fqn"
+        } else {
+            "--select-method=$fqn$paramsList"
+        }
     }
 
     private fun String.slashToDollar() = replace('/', '$')
+
+    class Name(compilation: Compilation) : CompilationTaskName<EmptyTaskResult>(
+        compilation = compilation,
+        internalName = "test",
+        operationMoniker = "testing",
+    )
 }

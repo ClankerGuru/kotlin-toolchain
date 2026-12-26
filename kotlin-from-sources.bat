@@ -21,16 +21,9 @@ REM ********** Build Amper from sources **********
 pushd "%~dp0"
 if errorlevel 1 goto fail
 
-echo Building Kotlin Toolchain distribution from sources...
-call kotlin.bat --log-level=warn do buildUnpackedDistribution
+powershell.exe -NoProfile -File "%~dp0/build-sources/build-in-alt-screen.ps1"
 if errorlevel 1 goto fail
 
-echo Publishing Kotlin Toolchain Android support plugin for delegated Gradle builds...
-rem The Kotlin Toolchain needs a published Amper Android Gradle plugin support for the delegated Gradle builds
-call kotlin.bat --log-level=warn publish -m amper-android-gradle-plugin mavenLocal
-if errorlevel 1 goto fail
-
-cls
 popd
 if errorlevel 1 goto fail
 
@@ -48,9 +41,16 @@ if "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
     goto fail
 )
 
-set AMPER_BUILD_DIR=build-from-sources
+set KOTLIN_FROM_SOURCES=true
+set KOTLIN_TOOLCHAIN_BUILD_DIR=build-from-sources
 set KOTLIN_CLI_WRAPPER_PATH=%~f0
 rem We use busybox here because it doesn't reinterpret the user-passed command-line arguments (that we pass via %*).
 rem Also this way we can use the unified launcher script (.sh)
-"%busybox_exe%" sh "%unpacked_cli_bin_dir%\launcher.sh" %*
-exit /B %ERRORLEVEL%
+rem The '& call' after the launcher run is to avoid the "Terminate batch job (Y/N)?" prompt
+"%busybox_exe%" sh "%unpacked_cli_bin_dir%\launcher.sh" %* & call :exitWithErrorLevel
+
+:exitWithErrorLevel
+@rem We use "%COMSPEC%" /d /c exit so that and/or operators work properly when calling kotlin.bat directly from a script
+@rem without the `call` command. With a plain `exit /B %ERRORLEVEL%`, using `kotlin.bat && echo success` would print
+@rem 'success' even in case of failure. Consumers would have to use `call kotlin.bat && echo success` for it to work.`
+"%COMSPEC%" /d /c exit %ERRORLEVEL%

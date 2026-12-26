@@ -2,5 +2,6 @@ product: android/app
 
 settings:
   android:
+    applicationId: com.example.app
     minSdk: 30
     compileSdk: 27

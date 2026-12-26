@@ -1,0 +1,24 @@
+product: jvm/lib
+
+description: Android SDK tools provisioning support.
+
+apply:
+  - //sources/common.module-template.yaml
+  - //sources/used-in-idea.module-template.yaml
+
+dependencies:
+  - //sources/amper-problem-reporting: exported
+  - //sources/amper-events: exported
+  - //sources/core
+  - //sources/libraries/concurrency
+  - //sources/libraries/incremental-cache: exported
+  - //sources/libraries/stdlib-extended
+  - //sources/libraries/system-info
+  - //sources/libraries/telemetry
+  - $libs.android.tools.sdklib
+  - $libs.maven.artifact
+  - jakarta.xml.bind:jakarta.xml.bind-api:2.3.2
+
+test-dependencies:
+  - //sources/test-base
+  - $libs.opentelemetry.sdkTesting

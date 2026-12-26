@@ -4,18 +4,18 @@
 
 package org.jetbrains.amper.frontend.diagnostics
 
-import com.intellij.psi.PsiElement
 import org.jetbrains.amper.core.UsedInIdePlugin
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.SchemaBundle
 import org.jetbrains.amper.frontend.api.SchemaValueDelegate
 import org.jetbrains.amper.frontend.api.Trace
-import org.jetbrains.amper.frontend.messages.PsiBuildProblem
-import org.jetbrains.amper.frontend.messages.extractPsiElement
+import org.jetbrains.amper.frontend.asFileBuildProblemSource
 import org.jetbrains.amper.frontend.schema.AndroidVersion
 import org.jetbrains.amper.frontend.types.generated.*
+import org.jetbrains.amper.problems.reporting.BuildProblem
 import org.jetbrains.amper.problems.reporting.BuildProblemType
 import org.jetbrains.amper.problems.reporting.DiagnosticId
+import org.jetbrains.amper.problems.reporting.FileBuildProblemSource
 import org.jetbrains.amper.problems.reporting.Level
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.annotations.Nls
@@ -24,18 +24,19 @@ class AndroidVersionShouldBeAtLeastMinSdk(
     @UsedInIdePlugin
     val versionProp: SchemaValueDelegate<out AndroidVersion?>,
     @UsedInIdePlugin
-    val minSdkVersion: AndroidVersion
-) : PsiBuildProblem(Level.Error, BuildProblemType.InconsistentConfiguration) {
-
-    override val element: PsiElement
-        get() = versionProp.extractPsiElement()
+    val minSdkVersion: AndroidVersion,
+    private val versionName: String = versionProp.name,
+) : BuildProblem {
+    override val level: Level = Level.Error
+    override val type: BuildProblemType = BuildProblemType.InconsistentConfiguration
+    override val source: FileBuildProblemSource by lazy { versionProp.asFileBuildProblemSource() }
 
     override val diagnosticId: DiagnosticId = FrontendDiagnosticId.AndroidVersionShouldBeAtLeastMinSdk
 
     override val message: @Nls String
         get() = SchemaBundle.message(
             messageKey = "android.version.should.be.at.least.min.sdk",
-            versionProp.name,
+            versionName,
             versionProp.value,
             minSdkVersion,
         )
@@ -45,25 +46,29 @@ object AndroidVersionShouldBeAtLeastMinSdkFactory : AomSingleModuleDiagnosticFac
 
     override fun analyze(module: AmperModule, problemReporter: ProblemReporter) {
         val reportedPlaces = mutableSetOf<Trace?>()
+
+        fun reportIfTooLow(
+            minSdkVersion: AndroidVersion,
+            versionProp: SchemaValueDelegate<AndroidVersion>,
+            versionName: String,
+        ) {
+            val version = versionProp.value
+            if (version >= minSdkVersion) return
+            if (!reportedPlaces.add(versionProp.trace)) return
+
+            problemReporter.reportMessage(
+                AndroidVersionShouldBeAtLeastMinSdk(
+                    versionProp,
+                    minSdkVersion = minSdkVersion,
+                    versionName = versionName,
+                )
+            )
+        }
+
         module.fragments.forEach { fragment ->
             val settings = fragment.settings.android
-            val usedVersions = listOf(
-                settings.compileSdkDelegate,
-                settings.targetSdkDelegate,
-            )
-            val minSdkVersion = settings.minSdk
-            for (versionProp in usedVersions) {
-                val version = versionProp.value
-                if (version >= minSdkVersion) continue
-                if (!reportedPlaces.add(versionProp.trace)) continue
-
-                problemReporter.reportMessage(
-                    AndroidVersionShouldBeAtLeastMinSdk(
-                        versionProp,
-                        minSdkVersion = minSdkVersion,
-                    )
-                )
-            }
+            reportIfTooLow(settings.minSdk, settings.compileSdk.apiLevelDelegate, settings.compileSdkDelegate.name)
+            reportIfTooLow(settings.minSdk, settings.targetSdkDelegate, settings.targetSdkDelegate.name)
         }
     }
 }

@@ -13,14 +13,18 @@ apply:
   - //sources/used-in-kotlin-notebook.module-template.yaml
 
 dependencies:
+  - //sources/libraries/compress
   - //sources/libraries/concurrency
   - //sources/libraries/gradle-module-metadata
+  - //sources/libraries/kotlin-archive
   - //sources/libraries/kotlin-project-structure-metadata
   - //sources/libraries/nio-filechannels
   - //sources/libraries/maven-central-configuration
   - //sources/libraries/system-info
   - //sources/libraries/telemetry: exported
   - //sources/libraries/incremental-cache: exported
+  - //sources/libraries/serialization-extended
+  - $kotlin.serialization.json
   - $libs.xmlutil.serialization
   - $libs.maven.artifact
   - $libs.kotlinx.coroutines.core
@@ -28,16 +32,17 @@ dependencies:
 
 test-dependencies:
   - //sources/test-base
+  - //sources/libraries/stdlib-extended
   - $libs.opentelemetry.sdkTesting
   - $libs.system.stubs.jupiter
+  - $kotlin.reflect
 
 settings:
   jvm:
     # Used in IDEA (max 21) and Kotlin Notebook (max 11), so we take the lowest version 11
     release: 11
   kotlin:
-    serialization:
-      format: json
+    serialization: enabled
 
 plugins:
   generate-build-properties:

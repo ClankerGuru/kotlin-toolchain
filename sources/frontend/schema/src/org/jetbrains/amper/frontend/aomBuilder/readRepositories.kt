@@ -4,6 +4,7 @@
 
 package org.jetbrains.amper.frontend.aomBuilder
 
+import org.jetbrains.amper.frontend.MAVEN_CENTRAL_REPOSITORY_ID
 import org.jetbrains.amper.frontend.PublicationRepository
 import org.jetbrains.amper.frontend.RepositoryCredentials
 import org.jetbrains.amper.frontend.ResolutionRepository
@@ -18,6 +19,7 @@ import org.jetbrains.amper.mavencentral.MavenCentralDefaultConfiguration
 import org.jetbrains.amper.problems.reporting.BuildProblemType
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.stdlib.properties.readProperties
+import org.jetbrains.amper.stdlib.url.CustomizableUrl
 import kotlin.io.path.exists
 
 /**
@@ -66,14 +68,19 @@ fun Repository.Credentials.readCredentials(): RepositoryCredentials? {
 
 context(_: ProblemReporter)
 internal fun Module.readResolveRepositories(): List<ResolutionRepository> {
-    val customRepositories = repositories.orEmpty().filter { it.resolve }.map { repository ->
+    val customResolveRepositories = repositories.orEmpty().filter { it.resolve }.map { repository ->
         ResolutionRepository(
             id = repository.id,
             url = repository.url,
             credentials = repository.credentials?.readCredentials(),
         )
     }
-    return (defaultMavenRepositories + customRepositories)
+
+    val notOverriddenDefaultRepositories = defaultMavenRepositories.filter { defaultRepository ->
+        repositories.orEmpty().none { it.id == defaultRepository.id }
+    }
+
+    return (notOverriddenDefaultRepositories + customResolveRepositories)
         // deduplicating repository list by repository ID, taking the last entry corresponding to the id only.
         .asReversed()
         .distinctBy { it.id }
@@ -89,13 +96,15 @@ internal fun Module.readPublishRepositories(): List<PublicationRepository> =
         )
     }.distinctBy { it.id }
 
-private val defaultMavenRepositories = [
+val GOOGLE_REPOSITORY_URL = CustomizableUrl("https://maven.google.com", "KOTLIN_TOOLCHAIN_GOOGLE_REPOSITORY_URL")
+
+val defaultMavenRepositories = [
     ResolutionRepository(
-        id = "mavenCentral",
+        id = MAVEN_CENTRAL_REPOSITORY_ID,
         url = MavenCentralDefaultConfiguration.url,
     ),
     ResolutionRepository(
         id = "mavenGoogle",
-        url = "https://maven.google.com",
+        url = GOOGLE_REPOSITORY_URL.url,
     ),
 ]

@@ -17,6 +17,7 @@ import org.jetbrains.amper.frontend.api.Shorthand
 import org.jetbrains.amper.frontend.api.Trace
 import org.jetbrains.amper.frontend.api.Traceable
 import org.jetbrains.amper.frontend.api.TraceableString
+import org.jetbrains.amper.frontend.schema.swiftpm.SwiftPMDependencySchema
 import org.jetbrains.amper.frontend.userGuideUrl
 import java.nio.file.Path
 
@@ -72,6 +73,7 @@ interface SchemaMavenCoordinates : Traceable {
             SchemaMavenCoordinates::artifactId.name,
             SchemaMavenCoordinates::version.name,
             SchemaMavenCoordinates::classifier.name,
+            SchemaMavenCoordinates::packagingType.name,
         )
     }
     
@@ -79,9 +81,12 @@ interface SchemaMavenCoordinates : Traceable {
     val artifactId: String
     val version: String?
     val classifier: String?
+    val packagingType: String?
 }
 
-val SchemaMavenCoordinates.coordinates get() = "$groupId:$artifactId:$version"
+val SchemaMavenCoordinates.coordinates get() = "$groupId:$artifactId:$version" +
+        (classifier?.let { ":$it" } ?: "") +
+        (packagingType?.let { "@$it" } ?: "")
 
 @ExternalDependencyNotation
 class ExternalMavenDependency : ScopedDependency(), SchemaMavenCoordinates {
@@ -92,6 +97,7 @@ class ExternalMavenDependency : ScopedDependency(), SchemaMavenCoordinates {
     override val artifactId by value<String>()
     override val version by nullableValue<String>()
     override val classifier by nullableValue<String>()
+    override val packagingType by nullableValue<String>()
 }
 
 class InternalDependency : ScopedDependency() {
@@ -124,6 +130,7 @@ class UnscopedExternalMavenDependency : UnscopedExternalDependency(), SchemaMave
     override val artifactId by value<String>()
     override val version by nullableValue<String>()
     override val classifier by nullableValue<String>()
+    override val packagingType by nullableValue<String>()
 }
 
 class UnscopedCatalogDependency : UnscopedExternalDependency() {
@@ -143,6 +150,14 @@ class BomDependency : Dependency() {
     val bom by value<UnscopedExternalDependency>()
 }
 
+class RemoteSwiftPMDependencySchema : Dependency() {
+    val swiftPackage by value<SwiftPMDependencySchema.Remote>()
+}
+
+class LocalSwiftPMDependencySchema : Dependency() {
+    val localSwiftPackage by value<SwiftPMDependencySchema.Local>()
+}
+
 fun SchemaMavenCoordinates.toMavenCoordinates() = MavenCoordinates(
     groupId = groupId,
     artifactId = artifactId,
@@ -153,7 +168,7 @@ fun SchemaMavenCoordinates.toMavenCoordinates() = MavenCoordinates(
         )
     },
     classifier = classifier,
-    packagingType = null,
+    packagingType = packagingType,
     trace = trace,
 )
 

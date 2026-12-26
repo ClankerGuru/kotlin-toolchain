@@ -10,8 +10,8 @@ import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.multiple
 import org.jetbrains.amper.cli.commands.AmperSubcommand
 import org.jetbrains.amper.cli.userReadableError
-import org.jetbrains.amper.intellij.CommandLineUtils
-import org.jetbrains.amper.jvm.getDefaultJdk
+import org.jetbrains.amper.cli.quoting.quoteForCurrentPlatform
+import org.jetbrains.amper.jvm.getDefaultJdkInCommand
 import org.jetbrains.amper.processes.ProcessInput
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runProcess
@@ -42,9 +42,7 @@ private class JdkToolSubcommand(private val name: String) : AmperSubcommand(name
 
     override suspend fun run() {
         val cliContext = findCliContext()
-        val jdk = context(cliContext.problemReporter) {
-            cliContext.jdkProvider.getDefaultJdk()
-        }
+        val jdk = getDefaultJdkInCommand(cliContext)
         val ext = if (OsFamily.current.isWindows) ".exe" else ""
         val toolPath = jdk.javaExecutable.resolveSibling(name + ext)
         if (!toolPath.isExecutable()) {
@@ -53,11 +51,11 @@ private class JdkToolSubcommand(private val name: String) : AmperSubcommand(name
 
         val cmd = listOf(toolPath.pathString) + toolArguments
         val result = runProcess(
-            command = CommandLineUtils.quoteCommandLineForCurrentPlatform(cmd),
+            command = quoteForCurrentPlatform(cmd),
             outputMode = ProcessOutputMode.Inherit,
             input = ProcessInput.Inherit,
         )
-        if (result.exitCode != 0) {
+        if (result.exitCode.value != 0) {
             userReadableError("$name exited with exit code ${result.exitCode}")
         }
     }

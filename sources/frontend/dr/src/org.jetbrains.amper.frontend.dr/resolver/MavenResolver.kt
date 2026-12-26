@@ -17,6 +17,7 @@ import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.dependency.resolution.ResolvedGraph
 import org.jetbrains.amper.dependency.resolution.Resolver
 import org.jetbrains.amper.dependency.resolution.RootDependencyNodeWithContext
+import org.jetbrains.amper.dependency.resolution.dependencyPaths
 import org.jetbrains.amper.frontend.dr.resolver.diagnostics.collectBuildProblems
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.problems.reporting.BuildProblem
@@ -46,8 +47,10 @@ open class MavenResolver(
         scope: ResolutionScope,
         platform: ResolutionPlatform,
         resolveSourceMoniker: String,
+        transitive: Boolean = true,
     ): ResolvedGraph = resolveBomAware(repositories, scope, platform, resolveSourceMoniker,
-        mavenCoordinates = coordinates.map { MavenCoordinatesExt(it) }
+        mavenCoordinates = coordinates.map { MavenCoordinatesExt(it) },
+        transitive = transitive,
     )
 
     /**
@@ -63,12 +66,14 @@ open class MavenResolver(
         resolutionDepth: ResolutionDepth = ResolutionDepth.GRAPH_FULL,
         jvmRelease: JavaVersion? = null,
         mavenCoordinates: List<MavenCoordinatesExt>,
+        transitive: Boolean = true,
     ): ResolvedGraph = spanBuilder("mavenResolve")
         .setAttribute("repositories", repositories.joinToString(" "))
         .setAttribute("user-cache-root", userCacheRoot.path.pathString)
         .setAttribute("scope", scope.name)
         .setAttribute("platform", platform.name)
         .setAttribute("resolutionDepth", resolutionDepth.name)
+        .setAttribute("transitive", transitive)
         .apply { setAttribute("nativeTarget", platform.nativeTarget ?: return@apply) }
         .apply { setAttribute("wasmTarget", platform.wasmTarget ?: return@apply) }
         .use {
@@ -87,7 +92,7 @@ open class MavenResolver(
             )
 
             resolveAndReport(resolveSourceMoniker) {
-               Resolver().resolveDependencies(root)
+               Resolver().resolveDependencies(root, transitive = transitive)
             }
         }
 
@@ -126,6 +131,9 @@ open class MavenResolver(
         )
     }
 
+    // todo (AB): [KTC-5270]
+    //  Check all usages of this non-cli [MavenResolver] and figure out who and how handles the errors?
+    //  make sure ERROR diagnostics are not left unattended
     protected open fun handleProblems(buildProblems: List<BuildProblem>, resolveSourceMoniker: String) =
         Unit
 }
@@ -134,12 +142,13 @@ fun ResolvedGraph.toIncrementalCacheResult() =
     IncrementalCache.ExecutionResult(outputFiles = root.dependencyPaths(), expirationTime = expirationTime)
 
 fun DependencyNode.getExternalDependencies(directOnly: Boolean = false): List<MavenCoordinates> {
-    val uniqueDependencies = buildSet { fillExternalDependencies(this, directOnly) }
+    val uniqueDependencies = buildSet { fillExternalDependencies(this, visitedNodes = mutableSetOf(), directOnly) }
     return uniqueDependencies.sortedBy { it.toString() }
 }
 
 private fun DependencyNode.fillExternalDependencies(
     dependencies: MutableSet<MavenCoordinates>,
+    visitedNodes: MutableSet<DependencyNode>,
     directOnly: Boolean = false,
 ) {
     children.forEach {
@@ -147,8 +156,9 @@ private fun DependencyNode.fillExternalDependencies(
         // We only want to add external maven dependencies here anyway, or recurse, so let's not enumerate.
         if (it is MavenDependencyNode) {
             dependencies.add(it.mavenCoordinates())
-        } else if (!directOnly) {
-            it.fillExternalDependencies(dependencies, directOnly = false)
+        } else if (!directOnly && visitedNodes.add(it)) {
+            // All nodes of one module have the same children, so this function can reach a node more than one time
+            it.fillExternalDependencies(dependencies, visitedNodes, directOnly = false)
         }
     }
 }

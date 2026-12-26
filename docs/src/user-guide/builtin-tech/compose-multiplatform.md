@@ -37,6 +37,8 @@ Use `settings.compose.enabled` to enable Compose:
       - $compose.material3
     
     settings:
+      android:
+        applicationId: com.example.app
       compose: enabled # (2)!
     ```
 
@@ -48,7 +50,7 @@ Use `settings.compose.enabled` to enable Compose:
     ```yaml
     product:
       type: kmp/lib
-      platforms: [ jvm, android, iosSimulatorArm64, iosX64, iosArm64 ]
+      platforms: [ jvm, android, iosSimulatorArm64, iosArm64 ]
     
     dependencies:
       - $compose.foundation: exported # (1)!
@@ -66,7 +68,8 @@ Use `settings.compose.enabled` to enable Compose:
 Enabling Compose does the following:
 
 * configures the Compose compiler plugin for the Kotlin compiler
-* adds the required `org.jetbrains.compose.runtime:runtime` dependency (implicitly)
+* adds the required `org.jetbrains.compose.runtime:runtime` and `org.jetbrains.compose.components:components-resources`
+  dependencies (implicitly)
 * enables the built-in `$compose.*` library catalog for all optional Compose modules
 
 ### Custom Compose version
@@ -117,10 +120,11 @@ Read more about setting up and using compose resources in
 
 ### Generated accessors package
 
-By default, resources accessors are generated in the package `<sanitized-module-name>.generated.resources`, where 
-`<sanitized-module-name>` is the module name with all non-letter symbols replaced with `_`.
+By default, resources accessors are generated in the package `<sanitized-module-name>.generated.resources`. Names are
+sanitized by lowercasing them, replacing `-` characters with `_`, and prefixing them with `_` if they start with a
+digit.
 
-In the above example where the module name is `my-kmp-module`, the package name for the generated resources is 
+In the above example, where the module name is `my-kmp-module`, the package name for the generated resources is
 therefore `my_kmp_module.generated.resources`.
 
 You can customize the package name by setting the `settings.compose.resources.packageName` property in your module file:
@@ -132,7 +136,43 @@ settings:
       packageName: com.example.gen
 ```
 
-## :jetbrains-compose-hot-reload: Compose Hot Reload (experimental)
+!!! note "Modules published to a Maven repository"
+
+    Libraries usually declare publication coordinates in the `settings.publishing` section. When a `group` is declared
+    there, it is included in the default package, which becomes
+    `<sanitized-group>.<sanitized-artifact-id>.generated.resources`, where `<sanitized-artifact-id>` defaults to the
+    module name, just like the published coordinates do. This is the naming scheme of the Compose Multiplatform Gradle
+    plugin, so such a module gets the same package as it would in a Gradle build, as long as it keeps the default
+    `artifactId`. Modules without a `group` still differ from Gradle, though: Gradle derives a default group from the
+    root project name and the project path, while the Kotlin Toolchain uses the module name alone.
+
+### Customizing `Res` object name
+
+By default, generated resources accessors are extension of the `<resources-package-name>.Res` object.
+You can customize the name of this object via the `settings.compose.resources.nameOfResClass` property:
+```yaml
+settings:
+  compose:
+    resources:
+      nameOfResClass: Resources
+```
+Then the resources can be accessed like `Resources.string.hello` instead of `Res.string.hello`.
+
+### Making resource accessors public
+
+Generated `Res` object and the accessors are `internal` by default,
+so they are only visible in the module that has the resources.
+If you want to expose your resources to the consumers of your module and make them part of the module's API,
+you can use `settings.compose.resources.exposedAccessors` property:
+```yaml
+settings:
+  compose:
+    resources:
+      exposedAccessors: true
+```
+This will make the generated accessors and the `Res` class `public`.
+
+## :jetbrains-compose-hot-reload: Compose Hot Reload
 
 The Kotlin Toolchain supports [Compose Hot Reload](https://github.com/JetBrains/compose-hot-reload), allowing you to see UI changes in
 real-time without restarting the application. This significantly improves the developer experience by shortening the
@@ -142,33 +182,41 @@ feedback loop during UI development.
 
 === ":jetbrains-intellij-idea: IntelliJ IDEA"
 
-    To run your application with Compose Hot Reload, simply select the *Run with Compose Hot Reload* option from the 
+    To run your application with Compose Hot Reload, simply run your app from the 
     IDE:
 
     ![Compose Hot Reload special mode of running application](../../images/hot-reload-run-option.png)
     
-    ??? question "I don't have this option, please help!"
+    ??? question "My application doesn't start in the Hot Reload mode, please help!"
 
         Make sure that:
 
           * you have installed and enabled the [Kotlin Toolchain IDEA plugin](https://plugins.jetbrains.com/plugin/31850-kotlin-toolchain)
           * your module has the `jvm` target (`jvm/app` product type, or a library module with `jvm` platform)
 
+    ??? question "How do I run my app without the Hot Reload mode in the IDE?"
+
+        Modify the run configuration by removing the "Compose Hot Reload" option:
+        
+        ![Compose Hot Reload setting in Run configuration](../../images/hot-reload-disable-in-ide.png)
+
     In this mode, IDEA will recompile and hot-reload your application based on file system changes.
 
 === ":octicons-terminal-16: CLI"
 
-    To run your application with Compose Hot Reload from the [command line](../../cli/index.md), use the
-    `--compose-hot-reload-mode` flag:
-    
+    If your JVM application has Compose enabled, you can simply run it from the [command line](../../cli/index.md) with the `kotlin run` command.
+
+    It is equivalent to running it with the `--compose-hot-reload` flag:
+
     ```shell
-    ./kotlin run --compose-hot-reload-mode
+    ./kotlin run --compose-hot-reload
     ```
 
-    !!! warning "No file-system watch"
+    If you want to run it without Compose Hot Reload, use the `--no-compose-hot-reload` flag:
 
-        At the moment, the Kotlin CLI doesn't watch the file system for changes, so the only way to reap the benefits
-        of Compose Hot Reload is to run the application from the IDE.
+    ```shell
+    ./kotlin run --no-compose-hot-reload
+    ```
 
 When you run your application with Compose Hot Reload enabled:
 
@@ -176,6 +224,7 @@ When you run your application with Compose Hot Reload enabled:
   hot-swap capabilities
 - The Java agent for Compose Hot Reload is attached during execution
 - A small Compose Hot Reload devtools icon appears next to the application window, indicating that the feature is active
+- A file watcher is attached to detect changes in your source files and automatically recompile the application
 
 ![Compose Hot Reload dev tools](../../images/hot-reload-devtools.png) 
 
@@ -224,6 +273,35 @@ A clickable gutter icon will appear on the left side of the composable.
         // Your composable code here
     }
     ```
+
+### Connect an AI agent
+
+Compose Hot Reload provides an [MCP](https://modelcontextprotocol.io) server that lets an AI agent inspect the
+composables of the running application (including screenshots of them), trigger hot reloads, and interact with the
+UI by triggering actions such as button clicks, typing text, and scrolling.
+This is much faster than taking OS screenshots of the desktop app or using mobile simulators.
+
+Start your application with `./kotlin run --compose-hot-reload` (or the *Run with Compose Hot Reload* option in the IDE),
+and configure your agent to launch the MCP server with the `compose-hot-reload-mcp-server` command.
+Most agents read this configuration from an `.mcp.json` file in the project root:
+
+```json
+{
+  "mcpServers": {
+    "Compose Hot Reload": {
+      "command": "./kotlin",
+      "args": [
+        "compose-hot-reload-mcp-server"
+      ]
+    }
+  }
+}
+```
+
+!!! note
+
+    The MCP server requires Compose Hot Reload `1.2.0` or later. It finds the running application via the
+    build directory, so if you customize it, use the same build directory for `run --compose-hot-reload`.
 
 ### Custom Compose Hot Reload version
 

@@ -7,86 +7,85 @@ package org.jetbrains.amper.tasks.android
 import com.android.ddmlib.AndroidDebugBridge
 import com.android.ddmlib.CollectingOutputReceiver
 import com.android.ddmlib.IDevice
-import com.android.ddmlib.IShellOutputReceiver
 import com.android.prefs.AndroidLocationsSingleton
 import com.android.repository.api.ConsoleProgressIndicator
 import com.android.sdklib.AndroidVersion
 import com.android.sdklib.AndroidVersion.VersionCodes.UPSIDE_DOWN_CAKE
 import com.android.sdklib.devices.DeviceManager
+import com.android.sdklib.internal.avd.AvdInfo
 import com.android.sdklib.internal.avd.AvdManager
+import com.android.sdklib.internal.avd.AvdNames
+import com.android.sdklib.internal.avd.ConfigKey
+import com.android.sdklib.internal.avd.OnDiskSkin
 import com.android.sdklib.repository.AndroidSdkHandler
 import com.android.utils.StdLogger
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.decodeFromString
-import nl.adaptivity.xmlutil.serialization.XML
-import nl.adaptivity.xmlutil.serialization.XmlElement
-import nl.adaptivity.xmlutil.serialization.XmlSerialName
+import org.jetbrains.amper.android.tools.AndroidEmulatorFailedException
+import org.jetbrains.amper.android.tools.AndroidTools
+import org.jetbrains.amper.android.tools.EmulatorBootFailureException
+import org.jetbrains.amper.android.tools.awaitBootCompleted
+import org.jetbrains.amper.android.tools.manifest.findMainLauncherActivity
 import org.jetbrains.amper.cli.userReadableError
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
 import org.jetbrains.amper.engine.RunTask
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.singleSourceRoot
 import org.jetbrains.amper.processes.ProcessLeak
-import org.jetbrains.amper.processes.startLongLivedProcess
 import org.jetbrains.amper.tasks.MobileRunSettings
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.util.BuildType
+import org.slf4j.LoggerFactory
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
 import kotlin.io.path.exists
 import kotlin.io.path.pathString
-import kotlin.io.path.readText
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import org.jetbrains.amper.frontend.schema.AndroidVersion as AmperAndroidVersion
 
 const val headlessEmulatorModePropertyName = "org.jetbrains.amper.android.emulator.headless"
 
-class AndroidRunTask(
-    override val taskName: TaskName,
+internal class AndroidRunTask(
+    override val taskName: Name,
     override val module: AmperModule,
     override val buildType: BuildType,
     private val runSettings: MobileRunSettings,
     private val androidSdkPath: Path,
     private val avdPath: Path,
-) : RunTask {
+    private val androidPlatformPackages: List<TaskDependency<GetAndroidPlatformFileFromPackageTask.Result>>,
+    private val androidBuild: TaskDependency<AndroidDelegatedGradleTask.Result>,
+) : RunTask<AndroidRunTask.Result> {
     override val platform: Platform
         get() = Platform.ANDROID
 
     private val fragments = module.fragments.filter { !it.isTest && it.platforms.contains(platform) }
 
+    private val logger = LoggerFactory.getLogger(javaClass)
+
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        val adb = waitForAdbConnection()
+    override suspend fun run(): Result {
         val androidFragment = fragments.filterIsInstance<LeafFragment>().singleOrNull()
             ?: error("Only one $platform fragment is expected")
 
-        val emulatorExecutable = (dependenciesResult
-            .filterIsInstance<GetAndroidPlatformFileFromPackageTask.Result>()
-            .flatMap { it.outputs.filter { it.endsWith("emulator") } }.singleOrNull()
+        val emulatorExecutable = (androidPlatformPackages
+            .flatMap { it.result.outputs }
+            .singleOrNull { it.endsWith("emulator") }
             ?: error("Emulator not found")).resolve("emulator")
 
-        val device = run {
-            runSettings.deviceId?.let { deviceId ->
-                adb.devices.find { it.serialNumber == deviceId } ?: userReadableError(
-                    "Unable to find the device with the serial = `$deviceId`, available devices: ${adb.devices.joinToString { it.serialNumber }}"
-                )
-            } ?: adb.selectOrCreateVirtualDevice(
-                androidTarget = androidFragment.settings.android.targetSdk.versionNumber,
-                emulatorExecutable = emulatorExecutable,
-            )
-        }.waitForBootCompleted()
+        val androidTools = AndroidTools(androidSdkPath, avdPath, emulatorExecutable)
+        val adb = androidTools.getOrCreateDebugBridge()
 
-        val apk = dependenciesResult.filterIsInstance<AndroidDelegatedGradleTask.Result>()
-            .singleOrNull()?.artifacts?.firstOrNull() ?: error("Apk not found")
+        val androidVersion = AndroidVersion(androidFragment.settings.android.targetSdk.versionNumber, 0)
+        val device = adb.findEmulatorOrDevice(androidVersion) ?: startNewEmulator(androidVersion, androidTools)
+        try {
+            device.awaitBootCompleted()
+        } catch (e: EmulatorBootFailureException) {
+            userReadableError(message = e.message, cause = e.cause)
+        }
+
+        val apk = androidBuild.result.artifacts.firstOrNull() ?: error("Apk not found")
 
         // https://developer.android.com/about/versions/14/behavior-changes-all
         val unsupportedMinSdk = androidFragment.settings.android.minSdk <= AmperAndroidVersion(23)
@@ -102,8 +101,11 @@ class AndroidRunTask(
         val activityName = findActivityToLaunch(androidFragment) ?: userReadableError("Could not find activity to launch")
 
         val outputReceiver = CollectingOutputReceiver()
+        val applicationId = checkNotNull(androidFragment.settings.android.applicationId) {
+            "Application ID should've been set for the module ${module.userReadableName} and verified by the frontend"
+        }
         device.executeShellCommand(
-            "am start -a android.intent.action.MAIN -n ${androidFragment.settings.android.applicationId}/$activityName",
+            "am start -a android.intent.action.MAIN -n $applicationId/$activityName",
             outputReceiver
         )
 
@@ -121,32 +123,76 @@ class AndroidRunTask(
         return Result(device)
     }
 
-    /**
-     * Wait for adb connection
-     *
-     * Polling is the only way to wait for ADB connection
-     *
-     * And we need not only wait until adb is connected,
-     * but devices list first time initialized, otherwise the device's request right after connection returns an empty
-     * array
-     */
-    private suspend fun waitForAdbConnection(): AndroidDebugBridge {
-        AndroidDebugBridge.init(true)
-        val adb = AndroidDebugBridge.getBridge()
-            ?: AndroidDebugBridge.createBridge(
-                androidSdkPath.resolve("platform-tools/adb").toString(),
-                false,
-                30,
-                TimeUnit.SECONDS
+    private fun AndroidDebugBridge.findEmulatorOrDevice(
+        androidVersion: AndroidVersion,
+    ): IDevice? {
+        val deviceId = runSettings.deviceId
+        return if (deviceId == null) {
+            devices.firstOrNull { it.version.canRun(androidVersion) }
+        } else {
+            devices.find { it.serialNumber == deviceId }
+                ?: userReadableError("Unable to find the device with the serial = `$deviceId`, available devices: " +
+                                         devices.joinToString { it.serialNumber })
+        }
+    }
+
+    private suspend fun startNewEmulator(
+        androidVersion: AndroidVersion,
+        androidTools: AndroidTools,
+    ): IDevice {
+        val sdkHandler = AndroidSdkHandler.getInstance(AndroidLocationsSingleton, androidSdkPath)
+        val deviceManager = DeviceManager.createInstance(sdkHandler, StdLogger(StdLogger.Level.VERBOSE))
+        val avdManager = AvdManager.createInstance(sdkHandler, avdPath, deviceManager, StdLogger(StdLogger.Level.VERBOSE))
+        val avd = avdManager.validAvds.firstOrNull { it.androidVersion.canRun(androidVersion) }
+            ?: createNewAvd(sdkHandler, androidVersion, avdManager)
+
+        return try {
+            @OptIn(ProcessLeak::class) // we start the emulator as long-lived on purpose to avoid paying startup time
+            androidTools.startEmulatorAndAwaitOnline(
+                avdName = avd.name,
+                androidVersion = androidVersion,
+                headless = System.getProperty(headlessEmulatorModePropertyName).toBoolean(),
             )
-        flow {
-            while (!adb.hasInitialDeviceList()) {
-                emit(false)
-                delay(100)
-            }
-            emit(true)
-        }.first { it }
-        return adb
+        } catch (e: AndroidEmulatorFailedException) {
+            userReadableError(e.message)
+        }
+    }
+
+    private fun createNewAvd(
+        sdkHandler: AndroidSdkHandler,
+        androidVersion: AndroidVersion,
+        avdManager: AvdManager,
+    ): AvdInfo {
+        val consoleProgressIndicator = ConsoleProgressIndicator()
+        val systemImageManager = sdkHandler.getSystemImageManager(consoleProgressIndicator)
+        val systemImage = systemImageManager.images.firstOrNull { it.androidVersion.canRun(androidVersion) }
+            ?: error("System image for $androidVersion not found")
+        val systemImageVersion = systemImage.androidVersion.apiStringWithoutExtension
+        val avdDisplayName = "Pixel 9 API $systemImageVersion"
+        // The AVD name is used as a filename and passed to the emulator's -avd option.
+        // It doesn't support spaces or special characters, and thus needs sanitization with AvdNames.cleanAvdName()
+        val avdName = AvdNames.cleanAvdName(avdDisplayName)
+        // NB: Skin + AVD name + hardware config should match the phone specifications
+        // See Device Manager for specifications
+        return avdManager.createAvd(
+            avdFolder = AvdInfo.getDefaultAvdFolder(avdManager, avdName, false),
+            avdName = avdName,
+            systemImage = systemImage,
+            skin = androidSdkPath.resolve("skins/pixel_9").takeIf { it.exists() }?.let(::OnDiskSkin),
+            sdcard = null,
+            hardwareConfig = mutableMapOf(
+                ConfigKey.DISPLAY_NAME to avdDisplayName,
+                "hw.lcd.width" to "1080",
+                "hw.lcd.height" to "2424",
+                "hw.lcd.density" to "420",
+            ),
+            userSettings = mutableMapOf(),
+            bootProps = mutableMapOf(),
+            environment = mutableMapOf(),
+            deviceHasPlayStore = true,
+            removePrevious = true,
+            editExisting = true,
+        )
     }
 
     private fun findActivityToLaunch(androidFragment: LeafFragment): String? {
@@ -158,189 +204,14 @@ class AndroidRunTask(
         if (!manifestPath.exists()) {
             userReadableError("AndroidManifest.xml not found in ${manifestPath.parent}")
         }
-        return parseManifest(manifestPath)
-            .application
-            .activities
-            .firstOrNull {
-                val isMain = it.intentFilters.any { it.action.name == "android.intent.action.MAIN" }
-                val isLauncher = it.intentFilters.any { it.category.name == "android.intent.category.LAUNCHER" }
-                isMain && isLauncher
-            }
-            ?.name
+        return findMainLauncherActivity(manifestPath)
     }
-
-    private fun parseManifest(manifestPath: Path) = xml.decodeFromString<AndroidManifest>(manifestPath.readText())
-
-    private suspend fun AndroidDebugBridge.selectOrCreateVirtualDevice(
-        androidTarget: Int,
-        emulatorExecutable: Path
-    ): IDevice {
-        val androidVersion = AndroidVersion(androidTarget, 0)
-        val selectedDevice = devices.firstOrNull { it.version.canRun(androidVersion) }
-        return selectedDevice ?: run {
-            val sdkHandler = AndroidSdkHandler.getInstance(AndroidLocationsSingleton, androidSdkPath)
-            val consoleProgressIndicator = ConsoleProgressIndicator()
-            val systemImageManager = sdkHandler.getSystemImageManager(consoleProgressIndicator)
-            val systemImage = systemImageManager.images.firstOrNull { it.androidVersion.canRun(androidVersion) }
-                ?: error("System image for $androidVersion not found")
-            val deviceManager = DeviceManager.createInstance(sdkHandler, StdLogger(StdLogger.Level.VERBOSE))
-            val avdManager =
-                AvdManager.createInstance(sdkHandler, avdPath, deviceManager, StdLogger(StdLogger.Level.VERBOSE))
-            val avd = avdManager
-                .validAvds
-                .firstOrNull { it.androidVersion.canRun(androidVersion) }
-                ?: run {
-                    // create a new one
-                    avdManager.createAvd(
-                        /* avdFolder = */ avdPath.resolve("amper-$androidTarget.avd"),
-                        /* avdName = */ "amper-$androidTarget",
-                        /* systemImage = */ systemImage,
-                        /* skin = */ null,
-                        /* sdcard = */ null,
-                        /* hardwareConfig = */ mutableMapOf(
-                            "hw.lcd.width" to "1080",
-                            "hw.lcd.height" to "1920",
-                            "hw.lcd.density" to "420",
-                        ),
-                        /* userSettings = */ mutableMapOf(),
-                        /* bootProps = */ mutableMapOf(),
-                        /* environment = */ mutableMapOf(),
-                        /* deviceHasPlayStore = */ true,
-                        /* removePrevious = */ true,
-                        /* editExisting = */ true,
-                    )
-                }
-            runEmulator(emulatorExecutable, avd.name)
-            waitForDevice(androidVersion)
-        }
-    }
-
-    @OptIn(ProcessLeak::class)
-    private fun runEmulator(emulatorExecutable: Path, avdName: String) {
-        startLongLivedProcess(
-            command = buildList {
-                add(emulatorExecutable.pathString)
-                val headlessMode: String? = System.getProperty(headlessEmulatorModePropertyName)
-                if (headlessMode == "true") {
-                    add("-no-window")
-                }
-                add("-avd")
-                add(avdName)
-            },
-            workingDir = emulatorExecutable.parent,
-            environment = mapOf(
-                "ANDROID_AVD_HOME" to avdPath.toString(),
-                "ANDROID_HOME" to androidSdkPath.toString(),
-            )
-        )
-    }
-
-    private suspend fun waitForDevice(targetVersion: AndroidVersion): IDevice =
-        suspendCancellableCoroutine { continuation ->
-            val listener = object : AndroidDebugBridge.IDeviceChangeListener {
-                override fun deviceConnected(device: IDevice) = Unit
-                override fun deviceDisconnected(device: IDevice?) = Unit
-
-                override fun deviceChanged(device: IDevice, changeMask: Int) {
-                    if (device.state == IDevice.DeviceState.ONLINE && device.version.canRun(targetVersion)) {
-                        AndroidDebugBridge.removeDeviceChangeListener(this)
-                        continuation.resume(device)
-                    }
-                }
-            }
-            AndroidDebugBridge.addDeviceChangeListener(listener)
-            continuation.invokeOnCancellation {
-                AndroidDebugBridge.removeDeviceChangeListener(listener)
-            }
-        }
 
     data class Result(val device: IDevice) : TaskResult
-}
 
-private val xml = XML {
-    defaultPolicy {
-        ignoreUnknownChildren()
-        repairNamespaces = false
-    }
-}
-
-private suspend fun IDevice.waitForBootCompleted(interval: Duration = 10.milliseconds): IDevice {
-    flow {
-        while (true) {
-            emit(executeShellCommandAndGetOutput("getprop sys.boot_completed"))
-            delay(interval)
-        }
-    }.first { it.contains("1") }
-    return this
-}
-
-private suspend fun IDevice.executeShellCommandAndGetOutput(command: String): String =
-    suspendCancellableCoroutine { continuation ->
-        var isCancelled = false
-        executeShellCommand(command, object : IShellOutputReceiver {
-            val stringBuilder = StringBuilder()
-
-            override fun addOutput(data: ByteArray, offset: Int, length: Int) {
-                stringBuilder.append(data.decodeToString(offset, offset + length))
-            }
-
-            override fun flush() {
-                continuation.resume(stringBuilder.toString())
-            }
-
-            override fun isCancelled(): Boolean = isCancelled
-        })
-        continuation.invokeOnCancellation {
-            isCancelled = true
-        }
-    }
-
-private const val namespace = "http://schemas.android.com/apk/res/android"
-private const val prefix = "android"
-
-@Serializable
-@XmlSerialName("manifest")
-private data class AndroidManifest(@XmlElement(true) val application: Application) {
-    @Serializable
-    @XmlSerialName("application")
-    data class Application(
-        @XmlElement(true)
-        @XmlSerialName("activity")
-        val activities: List<Activity>
-    ) {
-        @Serializable
-        @XmlSerialName("activity")
-        data class Activity(
-            @XmlSerialName("name", namespace, prefix)
-            val name: String,
-            @XmlElement(true)
-            @XmlSerialName("intent-filter")
-            val intentFilters: List<IntentFilter>
-        ) {
-            @Serializable
-            @XmlSerialName("intent-filter")
-            data class IntentFilter(
-                @XmlElement(true)
-                @XmlSerialName("action")
-                val action: Action,
-                @XmlElement(true)
-                @XmlSerialName("category")
-                val category: Category
-            ) {
-                @Serializable
-                @XmlSerialName("action")
-                data class Action(
-                    @XmlSerialName("name", namespace, prefix)
-                    val name: String
-                )
-
-                @Serializable
-                @XmlSerialName("category")
-                data class Category(
-                    @XmlSerialName("name", namespace, prefix)
-                    val name: String
-                )
-            }
-        }
-    }
+    class Name(compilation: Compilation) : CompilationTaskName<Result>(
+        compilation = compilation,
+        internalName = "run",
+        operationMoniker = "running the app",
+    )
 }

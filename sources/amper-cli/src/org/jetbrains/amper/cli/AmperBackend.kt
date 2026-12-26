@@ -4,13 +4,17 @@
 
 package org.jetbrains.amper.cli
 
-import kotlinx.coroutines.CoroutineScope
+import org.jetbrains.amper.CliBundle
 import org.jetbrains.amper.buildinfo.AmperBuild
+import org.jetbrains.amper.cli.analytics.CliFusReporter
+import org.jetbrains.amper.cli.analytics.fusTestFilterKinds
+import org.jetbrains.amper.cli.analytics.toFusBuildType
+import org.jetbrains.amper.cli.analytics.toFusPlatform
 import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.options.UserJvmArgsOption
-import org.jetbrains.amper.cli.widgets.TaskProgressRenderer
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.engine.BuildTask
+import org.jetbrains.amper.engine.Compilation
 import org.jetbrains.amper.engine.GenerateKlibsForIdeTask
 import org.jetbrains.amper.engine.MaybeBuildTypeAware
 import org.jetbrains.amper.engine.MaybePlatformAware
@@ -23,36 +27,47 @@ import org.jetbrains.amper.engine.TaskExecutor.TaskExecutionFailed
 import org.jetbrains.amper.engine.TaskGraph
 import org.jetbrains.amper.engine.TestTask
 import org.jetbrains.amper.engine.id
+import org.jetbrains.amper.engine.packagePathsOf
 import org.jetbrains.amper.engine.runTasksAndReportOnFailure
+import org.jetbrains.amper.events.sink.GlobalEventSink
 import org.jetbrains.amper.frontend.AmperModule
+import org.jetbrains.amper.frontend.MAVEN_CENTRAL_REPOSITORY_ID
 import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.TaskId
+import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies
 import org.jetbrains.amper.frontend.isDescendantOf
 import org.jetbrains.amper.frontend.plugins.CustomCommandFromPlugin
+import org.jetbrains.amper.frontend.publishingSettings
 import org.jetbrains.amper.frontend.schema.ProductType
+import org.jetbrains.amper.fus.schema.FusEvents
+import org.jetbrains.amper.fus.schema.FusModuleCountBucket
 import org.jetbrains.amper.incrementalcache.IncrementalCache
-import org.jetbrains.amper.system.info.Arch
+import org.jetbrains.amper.stdlib.collections.filterIf
+import org.jetbrains.amper.stdlib.collections.joinToString
+import org.jetbrains.amper.stdlib.collections.mapToSet
 import org.jetbrains.amper.system.info.OsFamily
-import org.jetbrains.amper.system.info.SystemInfo
 import org.jetbrains.amper.tasks.AllRunSettings
 import org.jetbrains.amper.tasks.CinteropGenSettings
-import org.jetbrains.amper.tasks.CommonTaskType
+import org.jetbrains.amper.tasks.PackageSettings
 import org.jetbrains.amper.tasks.ProjectTasksBuilder
+import org.jetbrains.amper.tasks.PublishSettings
 import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.compose.GenerateResClassTask
 import org.jetbrains.amper.tasks.compose.GenerateResourceAccessorsTask
 import org.jetbrains.amper.tasks.compose.isComposeEnabledFor
 import org.jetbrains.amper.tasks.composeHotReloadMode
 import org.jetbrains.amper.tasks.getModuleDependencies
-import org.jetbrains.amper.tasks.getTaskName
 import org.jetbrains.amper.tasks.ios.IosPreBuildTask
-import org.jetbrains.amper.tasks.ios.IosTaskType
+import org.jetbrains.amper.tasks.ios.XcodeBuildSettingsResolution
 import org.jetbrains.amper.tasks.jvm.JvmCompileTask
 import org.jetbrains.amper.tasks.jvm.JvmHotRunTask
+import org.jetbrains.amper.tasks.native.swiftpm.IntegrateLinkagePackageIfNeededTask
+import org.jetbrains.amper.tasks.native.swiftpm.checkNoPublishedLocalSwiftPackages
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.useWithoutCoroutines
 import org.jetbrains.amper.util.BuildType
+import org.jetbrains.amper.util.currentHostRunnablePlatforms
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
@@ -73,18 +88,27 @@ class AmperBackend(
      */
     val cinteropGenSettings: CinteropGenSettings = CinteropGenSettings(),
     /**
+     * Settings for the packaging tasks, passed from the `package` command.
+     */
+    val packageSettings: PackageSettings = PackageSettings(),
+    val publishSettings: PublishSettings = PublishSettings(),
+    /**
      * Whether to include tasks that come from plugins to the task graph.
      * Affects both Amper and Maven-compat plugins.
      */
     val includePluginTasks: Boolean = true,
     /**
+     * See [XcodeBuildSettingsResolution].
+     */
+    val xcodeBuildSettingsResolution: XcodeBuildSettingsResolution = XcodeBuildSettingsResolution,
+    /**
      * Defines how other tasks are executed if a task fails.
      */
     val taskExecutionMode: TaskExecutor.Mode = TaskExecutor.Mode.FAIL_FAST,
     /**
-     * Background scope is terminated when project-related activities are finished (e.g., on Amper exit)
+     * Global event sink to use.
      */
-    val backgroundScope: CoroutineScope,
+    globalEventSink: GlobalEventSink,
 ) {
     internal val taskGraph: TaskGraph by lazy {
         spanBuilder("Build task graph").useWithoutCoroutines {
@@ -94,18 +118,20 @@ class AmperBackend(
                 runSettings = runSettings,
                 cinteropGenSettings = cinteropGenSettings,
                 includePluginTasks = includePluginTasks,
+                xcodeBuildSettingsResolution = xcodeBuildSettingsResolution,
+                packageSettings = packageSettings,
+                publishSettings = publishSettings,
             ).build()
         }
     }
 
     private val taskExecutor: TaskExecutor by lazy {
-        TaskExecutor(taskGraph, taskExecutionMode, context.problemReporter) {
-            TaskProgressRenderer(
-                terminal = context.terminal,
-                coroutineScope = backgroundScope,
-                executionPlan = it,
-            )
-        }
+        TaskExecutor(
+            graph = taskGraph,
+            mode = taskExecutionMode,
+            problemReporter = context.problemReporter,
+            globalEventSink = globalEventSink,
+        )
     }
 
     /**
@@ -136,21 +162,35 @@ class AmperBackend(
         val platformsToCompile = platforms ?: possibleCompilationPlatforms
         val modulesToCompile = (modules?.map { model.getModuleByName(it) } ?: model.modules).toSet()
 
-        val taskIds = taskGraph
+        val tasksOfModules = taskGraph
             .tasks
-            .filterIsInstance<BuildTask>()
-            .filter {
-                it.platform in platformsToCompile && it.module in modulesToCompile
-            }
+            .filterIsInstance<BuildTask<*>>()
+            .filter { it.module in modulesToCompile }
+
+        val tasksOfModulesAndPlatforms = tasksOfModules.filter { it.platform in platformsToCompile }
+
+        val tasks = tasksOfModulesAndPlatforms
             .filterByBuildTypeAndReport(
                 explicit = buildTypes,
                 default = BuildType.Debug,
             )
-            .map { it.id }
-            .toSet()
+
+        // TODO select platforms and modules to compile up front in the command, and move the FUS event there
+        CliFusReporter.log(FusEvents.BuildCommandInvoked) {
+            moduleCount = FusModuleCountBucket.of(modulesToCompile.size)
+            modulesFiltered = modules != null
+            builtPlatforms = tasks.map { it.platform.toFusPlatform() }
+            requestedPlatforms = platforms?.map { it.toFusPlatform() }
+            requestedBuildTypes = buildTypes?.map { it.toFusBuildType() }
+        }
+
+        val taskIds = tasks.mapToSet { it.id }
         logger.debug("Selected tasks to compile: ${formatTaskNames(taskIds)}")
 
         if (taskIds.isEmpty()) {
+            if (modules != null && platforms != null && tasksOfModules.isNotEmpty() && tasksOfModulesAndPlatforms.isEmpty()) {
+                errorUnsupportedPlatforms(modulesToCompile, platforms)
+            }
             // TODO: Give more info on why there is nothing to build
             logger.warn("Nothing to build")
             return
@@ -161,6 +201,10 @@ class AmperBackend(
     /**
      * Called by the 'package' command.
      * Packages artifacts for distribution for all included modules/platforms/buildTypes.
+     *
+     * Returns the absolute paths of the packages that were produced by the selected packaging tasks.
+     * Paths produced by task dependencies, such as intermediate JARs, are not included, and neither are the
+     * other artifacts that the underlying build tooling may produce alongside the packages.
      *
      * If [platforms] is specified, only packaging for those platforms should be run.
      *
@@ -175,7 +219,7 @@ class AmperBackend(
         modules: Set<String>? = null,
         buildTypes: Set<BuildType>? = null,
         formats: Set<PackageTask.Format>? = null,
-    ) {
+    ): List<Path> {
         val possiblePlatforms = if (OsFamily.current.isMac) {
             Platform.leafPlatforms
         } else {
@@ -187,9 +231,13 @@ class AmperBackend(
         val modulesToPackage = (modules?.map { model.getModuleByName(it) } ?: model.modules).toSet()
         val formatsToPackage = formats ?: PackageTask.Format.entries.toSet()
 
-        val taskIds = taskGraph
+        if (formats != null && PackageTask.Format.Ipa in formats) {
+            checkIpaPackagingIsPossible(explicitModules = modules?.let { modulesToPackage })
+        }
+
+        val selectedPackageTasks = taskGraph
             .tasks
-            .filterIsInstance<PackageTask>()
+            .filterIsInstance<PackageTask<*>>()
             .filter {
                 it.module in modulesToPackage &&
                 (it.platform == null || it.platform in platformsToPackage) &&
@@ -198,15 +246,51 @@ class AmperBackend(
                 explicit = buildTypes,
                 default = BuildType.Release,
             )
-            .map { it.id }
-            .toSet()
+
+        if (selectedPackageTasks.any { it.format == PackageTask.Format.Ipa }) {
+            // Validate credentials before running any tasks, but only when IPA packaging was selected.
+            packageSettings.ipa.authKey
+        }
+        val taskIds = selectedPackageTasks.map { it.id }.toSet()
 
         if (taskIds.isEmpty()) {
             userReadableError("No package tasks were found")
         }
 
         logger.debug("Selected tasks to package: ${formatTaskNames(taskIds)}")
-        taskExecutor.runTasksAndReportOnFailure(taskIds)
+        val results = taskExecutor.runTasksAndReportOnFailure(taskIds)
+
+        val packagePaths = selectedPackageTasks.flatMap { task -> results[task.id].packagePathsOf(task.format) }
+        val absolutePackagePaths = packagePaths.map { it.toAbsolutePath().normalize() }
+        return absolutePackagePaths.distinct().sortedBy { it.toString() }
+    }
+
+    /**
+     * Fails fast with a user-readable error if the explicitly requested `ipa` format can't be produced.
+     */
+    private fun checkIpaPackagingIsPossible(explicitModules: Set<AmperModule>?) {
+        val ipaFormat = PackageTask.Format.Ipa.value
+        val iosAppType = ProductType.IOS_APP.value
+        val nonIosAppModule = explicitModules?.firstOrNull { it.type != ProductType.IOS_APP }
+        if (nonIosAppModule != null) {
+            userReadableError(
+                "The '$ipaFormat' package format is only supported for modules with the '$iosAppType' " +
+                        "product type, but module '${nonIosAppModule.userReadableName}' has the " +
+                        "'${nonIosAppModule.type.value}' product type."
+            )
+        }
+        if (explicitModules == null && model.modules.none { it.type == ProductType.IOS_APP }) {
+            userReadableError(
+                "The '$ipaFormat' package format is only supported for modules with the '$iosAppType' product type, " +
+                        "but there are no such modules in the project."
+            )
+        }
+        if (!OsFamily.current.isMac) {
+            userReadableError(
+                "The '$ipaFormat' package format requires macOS with Xcode installed. " +
+                        "iOS apps can't be packaged on ${OsFamily.current}."
+            )
+        }
     }
 
     /**
@@ -232,14 +316,23 @@ class AmperBackend(
      */
     suspend fun runTasks(tasks: Set<TaskId>): Map<TaskId, TaskResult> = taskExecutor.runTasksAndReportOnFailure(tasks)
 
-    suspend fun publish(modules: Set<String>?, repositoryId: String) {
-        require(modules == null || modules.isNotEmpty())
-
-        if (modules != null) {
-            for (moduleName in modules) {
-                val module = model.getModuleByName(moduleName)
+    suspend fun publish(modules: Collection<AmperModule>, repositoryId: String) {
+        if (repositoryId == MAVEN_CENTRAL_REPOSITORY_ID) {
+            val nonPublishableModules = modules.filterNot { it.publishingSettings.mavenCentral.enabled }
+            if (nonPublishableModules.isNotEmpty()) {
+                userReadableError {
+                    val moduleOrModules = if (nonPublishableModules.size > 1) "modules" else "module"
+                    appendLine("The following $moduleOrModules cannot be published to Maven Central because " +
+                            "`settings.publishing.mavenCentral` is not enabled:")
+                    nonPublishableModules.forEach {
+                        appendLine("  - ${it.userReadableName}")
+                    }
+                }
+            }
+        } else {
+            for (module in modules) {
                 if (module.mavenPublishRepositories.none { it.id == repositoryId }) {
-                    if (module.mavenResolveRepositories.any { it.id == repositoryId }) {
+                    if (module.hasRepositoryWithId(repositoryId)) {
                         // TODO: Include trace info here?
                         userReadableError(
                             "Cannot publish to repository '${repositoryId}' because it's not marked as publishable. " +
@@ -247,25 +340,30 @@ class AmperBackend(
                                     "is set for this repository."
                         )
                     } else {
-                        userReadableError("Module '$moduleName' does not have repository with id '$repositoryId'")
+                        userReadableError("Module '${module.userReadableName}' does not have repository with id '$repositoryId'")
                     }
                 }
             }
         }
 
+        val moduleNames = modules.mapTo(mutableSetOf()) { it.userReadableName }
         val publishTasks = taskGraph.tasks
-            .filterIsInstance<PublishTask>()
-            .filter { it.targetRepositoryId == repositoryId }
-            .filter { modules == null || modules.contains(it.module.userReadableName) }
-            .map { it.id }
-            .toSet()
+            .filterIsInstance<PublishTask<*>>()
+            .filter { it.targetRepositoryId == repositoryId && it.module.userReadableName in moduleNames }
 
         if (publishTasks.isEmpty()) {
             userReadableError("No publish tasks were found for specified module and repository filters")
         }
 
-        logger.debug("Selected tasks to publish: ${formatTaskNames(publishTasks)}")
-        taskExecutor.runTasksAndReportOnFailure(publishTasks)
+        // Checked upfront, because building the artifacts of a publication can take a long time, and we don't want
+        // the user to wait for it just to be told that this publication cannot work in the first place.
+        publishTasks.filterNot { it.publishesToLocalRepository }.forEach {
+            it.module.checkNoPublishedLocalSwiftPackages(repositoryId)
+        }
+
+        val publishTaskIds = publishTasks.mapTo(mutableSetOf()) { it.id }
+        logger.debug("Selected tasks to publish: ${formatTaskNames(publishTaskIds)}")
+        taskExecutor.runTasksAndReportOnFailure(publishTaskIds)
     }
 
     suspend fun test(
@@ -280,25 +378,26 @@ class AmperBackend(
         moduleNamesToCheck.forEach { model.getModuleByName(it) }
 
         requestedPlatforms
-            ?.filter { it !in runnablePlatforms }
+            ?.filter { it !in currentHostRunnablePlatforms }
             ?.takeIf { it.isNotEmpty() }
             ?.let { unsupportedPlatforms ->
                 val message = """
                     Unable to run requested platform(s) on the current system.
                     
                     Requested unsupported platforms: ${formatPlatforms(unsupportedPlatforms)}
-                    Runnable platforms on the current system: ${formatPlatforms(runnablePlatforms)}
+                    Runnable platforms on the current system: ${formatPlatforms(currentHostRunnablePlatforms)}
                 """.trimIndent()
                 userReadableError(message)
             }
 
-        val allTestTasks = taskGraph.tasks.filterIsInstance<TestTask>()
+        val allTestTasks = taskGraph.tasks.filterIsInstance<TestTask<*>>()
         if (allTestTasks.isEmpty()) {
             userReadableError("No test tasks were found in the entire project")
         }
 
+        val platformsToTest = requestedPlatforms ?: currentHostRunnablePlatforms
         val platformTestTasks = allTestTasks
-            .filter { it.platform in (requestedPlatforms ?: runnablePlatforms) }
+            .filter { it.platform in platformsToTest }
             .filterByBuildTypeAndReport(
                 explicit = buildType?.let(::setOf),
                 default = BuildType.Debug,
@@ -325,15 +424,22 @@ class AmperBackend(
             logger.warn("The $UserJvmArgsOption option has no effect when running only non-JVM tests")
         }
 
-        val testTasks = includedTestTasks
-            .filter { task -> !excludeModules.contains(task.module.userReadableName) }
-            .map { it.id }
-            .toSet()
+        val testTasks = includedTestTasks.filter { it.module.userReadableName !in excludeModules }
         if (testTasks.isEmpty()) {
             userReadableError("No test tasks were found after applying exclude filters")
         }
 
-        taskExecutor.runTasksAndReportOnFailure(testTasks)
+        // TODO select platforms and modules to test up front in the command, and move the FUS event there
+        CliFusReporter.log(FusEvents.TestCommandInvoked) {
+            moduleCount = FusModuleCountBucket.of(testTasks.mapToSet { it.module.userReadableName }.size)
+            modulesFiltered = includeModules != null || excludeModules.isNotEmpty()
+            testedPlatforms = testTasks.mapToSet { it.platform.toFusPlatform() }.toList()
+            this.requestedPlatforms = requestedPlatforms?.map { it.toFusPlatform() } ?: []
+            requestedBuildType = buildType?.toFusBuildType()
+            usedTestFilterKinds = runSettings.testFilters.fusTestFilterKinds().toList()
+        }
+
+        taskExecutor.runTasksAndReportOnFailure(testTasks.mapToSet { it.id })
     }
 
     /**
@@ -372,9 +478,12 @@ class AmperBackend(
             when (check) {
                 is CheckEntry.Custom -> listOf(check.custom.performedBy)
                 CheckEntry.Tests ->
-                    taskGraph.tasks.filterIsInstance<TestTask>().filter {
-                        it.module in selectedModules && it.platform in runnablePlatforms
-                    }.map { it.id }
+                    taskGraph.tasks.filterIsInstance<TestTask<*>>().filter {
+                        it.module in selectedModules && it.platform in currentHostRunnablePlatforms
+                    }.filterByBuildTypeAndReport(
+                        explicit = null,
+                        default = BuildType.Debug,
+                    ).map { it.id }
             }
         }.toSet()
 
@@ -415,44 +524,32 @@ class AmperBackend(
         taskExecutor.runTasksAndReportOnFailure(resolvedCommands)
     }
 
-    suspend fun rebuildJvmAppForHotReload(
-        module: AmperModule,
+    suspend fun rebuildJvmModuleForHotReload(
+        moduleDependencies: ModuleDependencies,
     ) : List<IncrementalCache.Change> {
-        require(module.type == ProductType.JVM_APP)
+        val module = moduleDependencies.module
+        require(Platform.JVM in module.leafPlatforms) {
+            "Trying to rebuild the module ${module.userReadableName} for Hot Reload but it doesn't target JVM.\n" +
+                    "Supported platforms: ${module.leafPlatforms}"
+        }
 
         val taskIds = buildSet {
-            add(CommonTaskType.Compile.getTaskName(module, Platform.JVM).id)
-            module.getModuleDependencies(
+            add(JvmCompileTask.Name(Compilation(module, Platform.JVM)).id)
+            moduleDependencies.getModuleDependencies(
                 isTest = false,
                 Platform.JVM,
                 ResolutionScope.RUNTIME,
-                context.userCacheRoot,
-                context.incrementalCache
-            ).forEach { add(CommonTaskType.Compile.getTaskName(it, Platform.JVM).id) }
+            ).forEach { add(JvmCompileTask.Name(Compilation(it, Platform.JVM)).id) }
         }
         return runTasks(taskIds).values
             .filterIsInstance<JvmCompileTask.Result>()
             .flatMap { result -> result.changes }
     }
 
-    suspend fun runApplication(moduleName: String?, platform: Platform?, buildType: BuildType?) {
-        val moduleToRun = model.resolveModuleToRun(
-            moduleName = moduleName,
-            platform = platform,
-            hasDeviceId = runSettings.deviceId != null,
-            isComposeHotReload = false,
-        )
-        runApplication(moduleToRun, platform, buildType)
-    }
-
-    suspend fun runApplication(moduleToRun: AmperModule, platform: Platform?, buildType: BuildType?) {
-
-        val platformToRun = platform?.also { checkExplicitPlatformCanBeRun(it) }
-            ?: findSingleRunnablePlatform(moduleToRun)
-
-        if (platformToRun !in moduleToRun.leafPlatforms) {
+    suspend fun runApplication(moduleToRun: AmperModule, platform: Platform, buildType: BuildType?) {
+        if (platform !in moduleToRun.leafPlatforms) {
             userReadableError("""
-                Platform '${platformToRun.pretty}' is not found for module '${moduleToRun.userReadableName}'.
+                Platform '${platform.pretty}' is not found for module '${moduleToRun.userReadableName}'.
 
                 Available platforms: ${formatPlatforms(moduleToRun.leafPlatforms)}
             """.trimIndent())
@@ -460,14 +557,11 @@ class AmperBackend(
         if (runSettings.composeHotReloadMode && !isComposeEnabledFor(moduleToRun)) {
             userReadableError("Compose must be enabled to use Compose Hot Reload mode")
         }
-        if (runSettings.userJvmArgs.isNotEmpty() && platformToRun != Platform.JVM) {
-            logger.warn("The $UserJvmArgsOption option have no effect when running a non-JVM app")
-        }
 
         val moduleRunTasks = taskGraph.tasks
-            .filterIsInstance<RunTask>()
-            .filter { runSettings.composeHotReloadMode == it is JvmHotRunTask }
-            .filter { it.module == moduleToRun && it.platform == platformToRun }
+            .filterIsInstance<RunTask<*>>()
+            .filterIf(runSettings.composeHotReloadMode) { it is JvmHotRunTask }
+            .filter { it.module == moduleToRun && it.platform == platform }
             .filterByBuildTypeAndReport(
                 explicit = buildType?.let(::setOf),
                 default = BuildType.Debug,
@@ -483,13 +577,13 @@ class AmperBackend(
                             "See the documentation for more info:\n" +
                             "${AmperBuild.documentationUrl}/user-guide/product-types",
                 )
-                else -> userReadableError("No run tasks are available for module '${moduleToRun.userReadableName}' and platform '${platformToRun.pretty}'")
+                else -> userReadableError("No run tasks are available for module '${moduleToRun.userReadableName}' and platform '${platform.pretty}'")
             }
         }
 
         val task = moduleRunTasks.singleOrNull()
             ?: error("Multiple run tasks match the selected module '${moduleToRun.userReadableName}' " +
-                    "and platform '${platformToRun.pretty}'")
+                    "and platform '${platform.pretty}'")
 
         runTask(task.id)
     }
@@ -502,88 +596,6 @@ class AmperBackend(
             "Module '${module.userReadableName}' of type '${module.type.value}' cannot be run directly by the Kotlin Toolchain at the moment.\n" +
                     "See the documentation for more info:\n$documentationUrl",
         )
-    }
-
-    private fun checkExplicitPlatformCanBeRun(platform: Platform) {
-        if (platform !in runnablePlatforms) {
-            userReadableError("Code compiled for the '${platform.pretty}' platform cannot be run from the current host")
-        }
-        if (runSettings.composeHotReloadMode && platform != Platform.JVM) {
-            userReadableError(
-                "Compose Hot Reload only supports the JVM platform and cannot work with '${platform.pretty}'. " +
-                        "Please remove the '--compose-hot-reload-mode' or the '--platform' option."
-            )
-        }
-        if (runSettings.deviceId != null && !platform.supportsDeviceSelection) {
-            userReadableError(
-                "Platform '${platform.pretty}' does not support device selection with --device-id. " +
-                        "Please remove the option."
-            )
-        }
-        if (runSettings.deviceId == null && platform.requiresPhysicalDeviceSelection) {
-            userReadableError(
-                "Platform '${platform.pretty}' requires selecting a physical device. " +
-                        "Please provide the --device-id option."
-            )
-        }
-    }
-
-    private fun findSingleRunnablePlatform(moduleToRun: AmperModule): Platform {
-        val runnablePlatformsIgnoringDeviceId = (moduleToRun.leafPlatforms intersect runnablePlatforms)
-            .ifEmpty {
-                userReadableError(
-                    "None of the platforms of module '${moduleToRun.userReadableName}' can be run from " +
-                            "the current host.\n\n" +
-                            "Current platforms: ${formatModulePlatforms(moduleToRun)}"
-                )
-            }
-        val effectivelyRunnablePlatforms = runnablePlatformsIgnoringDeviceId
-            .filter { !runSettings.composeHotReloadMode || it == Platform.JVM }
-            .ifEmpty {
-                userReadableError(
-                    "Module '${moduleToRun.userReadableName}' doesn't support Compose Hot Reload because it's not a " +
-                            "JVM application. Please remove the --compose-hot-reload-mode option."
-                )
-            }
-            .filter { runSettings.deviceId == null || it.supportsDeviceSelection }
-            .ifEmpty {
-                val platformsAreFiltered = runnablePlatformsIgnoringDeviceId.size < moduleToRun.leafPlatforms.size
-                userReadableError {
-                    append("No platforms of module '${moduleToRun.userReadableName}'")
-                    if (platformsAreFiltered) {
-                        append(" that are runnable on this host")
-                    }
-                    appendLine(" support device selection with --device-id. Please remove the option.")
-                    appendLine()
-                    appendLine("Current platforms: ${formatModulePlatforms(moduleToRun)}")
-                    if (platformsAreFiltered) {
-                        appendLine("Runnable on this host: ${formatPlatforms(runnablePlatformsIgnoringDeviceId)}")
-                    }
-                }
-            }
-            .filter { runSettings.deviceId != null || !it.requiresPhysicalDeviceSelection }
-            .ifEmpty {
-                userReadableError("Please select a physical device to run module '${moduleToRun.userReadableName}' " +
-                        "with --device-id.")
-            }
-        if (effectivelyRunnablePlatforms.size > 1) {
-            // special case where there is definitely a preference to avoid Rosetta
-            if (effectivelyRunnablePlatforms.toSet() == setOf(Platform.MACOS_X64, Platform.MACOS_ARM64)
-                && SystemInfo.CurrentHost.family.isMac
-                && SystemInfo.CurrentHost.arch == Arch.Arm64
-            ) {
-                return Platform.MACOS_ARM64
-            }
-            // we still list runnablePlatformsIgnoringDeviceId in the error, because we don't know if the user will
-            // add --device-id in the next try
-            userReadableError("""
-                Multiple platforms are available to run in module '${moduleToRun.userReadableName}'.
-                Please specify one with '--platform' argument.
-
-                Runnable on this host: ${formatPlatforms(runnablePlatformsIgnoringDeviceId)}
-            """.trimIndent())
-        }
-        return effectivelyRunnablePlatforms.single()
     }
 
     /**
@@ -611,11 +623,19 @@ class AmperBackend(
                 """.trimIndent())
         }
 
-        val taskId = IosTaskType.PreBuildIosApp.getTaskName(
-            module = module,
-            platform = platform,
-            isTest = false,
-            buildType = buildType,
+        runTask(
+            IntegrateLinkagePackageIfNeededTask.Name(
+                module = module,
+            ).id
+        )
+
+        val taskId = IosPreBuildTask.Name(
+            Compilation(
+                module = module,
+                platform = platform,
+                isTest = false,
+                buildType = buildType,
+            )
         ).id
         // If this cast fails, it should be an internal error anyway, no need for special handling
         return runTask(taskId) as IosPreBuildTask.Result
@@ -626,8 +646,8 @@ class AmperBackend(
      */
     suspend fun generateKlibsForIde() {
         val taskIds = taskGraph.tasks
-            .filterIsInstance<GenerateKlibsForIdeTask>()
-            .mapTo(mutableSetOf(), Task::id)
+            .filterIsInstance<GenerateKlibsForIdeTask<*>>()
+            .mapTo(mutableSetOf()) { it.id }
         if (taskIds.isEmpty()) return // silently
         runTasks(taskIds)
     }
@@ -642,13 +662,25 @@ class AmperBackend(
                 // directory is a dependency of GenerateResourceAccessorsTask.
                 it is GenerateResourceAccessorsTask || it is GenerateResClassTask
             }
-            .mapTo(mutableSetOf(), Task::id)
+            .mapTo(mutableSetOf(), Task<*>::id)
         if (taskIds.isEmpty()) return
         runTasks(taskIds)
     }
 
     private fun formatTaskNames(publishTasks: Collection<TaskId>) =
         publishTasks.map { it.value }.sorted().joinToString(" ")
+
+    private fun errorUnsupportedPlatforms(modules: Set<AmperModule>, platforms: Set<Platform>): Nothing {
+        val commonPlatforms = modules.map { it.leafPlatforms }.reduce { acc, it -> acc intersect it }
+        userReadableError(
+            CliBundle.message(
+                "build.unsupported.platforms",
+                formatModules(modules),
+                formatPlatforms(platforms),
+                formatPlatforms(commonPlatforms).ifEmpty { "none" },
+            )
+        )
+    }
 
     private fun <T> List<T>.filterByBuildTypeAndReport(
         explicit: Set<BuildType>?,
@@ -670,3 +702,11 @@ class AmperBackend(
 
     private val logger: Logger = LoggerFactory.getLogger(javaClass)
 }
+
+/**
+ * Whether a repository with the given [repositoryId] is known to this module, whether it is declared in the module
+ * configuration (for any purpose), or implicitly available for dependency resolution.
+ */
+private fun AmperModule.hasRepositoryWithId(repositoryId: String): Boolean =
+    mavenResolveRepositories.any { it.id == repositoryId }
+            || commonModuleNode.repositories.orEmpty().any { it.id == repositoryId }

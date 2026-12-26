@@ -12,7 +12,11 @@ import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.compilation.singleLeafFragment
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.engine.TaskName
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.TaskDependency
+import org.jetbrains.amper.engine.TaskGraphExecutionContext
+import org.jetbrains.amper.events.sink.operationEventScope
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.jdkSettings
@@ -24,9 +28,10 @@ import org.jetbrains.amper.jdk.provisioning.JdkProvisioningCriteria
 import org.jetbrains.amper.jdk.provisioning.orElse
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.run.ToolingArtifactsDownloader
+import org.jetbrains.amper.stdlib.collections.joinToString
 import org.jetbrains.amper.tasks.ComposeHotReloadSettings
+import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.JvmMainRunSettings
-import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.util.BuildType
 import java.io.File
 import java.nio.file.Path
@@ -35,8 +40,8 @@ import kotlin.io.path.div
 import kotlin.io.path.name
 import kotlin.io.path.pathString
 
-class JvmHotRunTask(
-    taskName: TaskName,
+internal class JvmHotRunTask(
+    taskName: Name,
     module: AmperModule,
     userCacheRoot: AmperUserCacheRoot,
     projectRoot: AmperProjectRoot,
@@ -48,6 +53,7 @@ class JvmHotRunTask(
     processRunner: ProcessRunner,
     private val buildOutputRoot: AmperBuildOutputRoot,
     private val hotReloadSettings: ComposeHotReloadSettings,
+    runtimeClasspathDependency: TaskDependency<JvmRuntimeClasspathTask.Result>,
     private val toolingArtifactsDownloader: ToolingArtifactsDownloader = ToolingArtifactsDownloader(
         userCacheRoot,
         incrementalCache
@@ -63,6 +69,8 @@ class JvmHotRunTask(
     incrementalCache,
     jdkProvider,
     processRunner,
+    runtimeClasspathDependency,
+    jdkDependency = null,
 ) {
     override val buildType: BuildType
         get() = BuildType.Debug
@@ -77,18 +85,22 @@ class JvmHotRunTask(
             .compose
     }
 
-    context(_: ProblemReporter)
-    override suspend fun getJvmArgs(dependenciesResult: List<TaskResult>): List<String> {
-        val agentClasspath = toolingArtifactsDownloader.downloadHotReloadAgent(
-            hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
-        )
+    context(_: ProblemReporter, executionContext: TaskGraphExecutionContext)
+    override suspend fun getJvmArgs(): List<String> {
+        val agentClasspath = context(executionContext.problemReporter) {
+            toolingArtifactsDownloader.downloadHotReloadAgent(
+                hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
+            )
+        }
         val agent = agentClasspath.singleOrNull { it.name.startsWith("hot-reload-agent") }
                 ?: error("Can't find hot-reload-agent in agent classpath:\n${agentClasspath.joinToString("\n")}")
 
-        val devToolsClasspath = toolingArtifactsDownloader.downloadDevTools(
-            hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
-            composeVersion = composeSettingsJvm.version,
-        )
+        val devToolsClasspath = context(executionContext.problemReporter) {
+            toolingArtifactsDownloader.downloadDevTools(
+                hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
+                composeVersion = composeSettingsJvm.version,
+            )
+        }
 
         val orchestrationPort = hotReloadSettings.orchestrationPort.await()
 
@@ -108,9 +120,9 @@ class JvmHotRunTask(
         return amperJvmArgs + runSettings.userJvmArgs
     }
 
-    context(_: ProblemReporter)
-    override suspend fun getClasspath(dependenciesResult: List<TaskResult>): List<Path> {
-        val classpath = super.getClasspath(dependenciesResult)
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun getClasspath(): List<Path> {
+        val classpath = super.getClasspath()
         val agentClasspath = toolingArtifactsDownloader.downloadHotReloadAgent(
             hotReloadVersion = composeSettingsJvm.experimental.hotReload.version,
         )
@@ -129,8 +141,11 @@ class JvmHotRunTask(
         }
     }
 
-    context(_: ProblemReporter)
-    override suspend fun getJdk(): Jdk {
+    context(executionContext: TaskGraphExecutionContext)
+    override suspend fun getJdk(): Jdk = operationEventScope(
+        moniker = "provisioning Hot Reload runtime",
+        sink = executionContext.eventSink,
+    ) {
         return jdkProvider.getJdk(
             criteria = JdkProvisioningCriteria(
                 majorVersion = module.jdkSettings.version, // we want a JBR in the same version as the user's JDK
@@ -148,4 +163,10 @@ class JvmHotRunTask(
             return buildOutputRoot.path / "hot-reload-app.pid"
         }
     }
+
+    class Name(compilation: Compilation) : CompilationTaskName<EmptyTaskResult>(
+        compilation = compilation,
+        internalName = "hotRun",
+        operationMoniker = "running (hot)",
+    )
 }

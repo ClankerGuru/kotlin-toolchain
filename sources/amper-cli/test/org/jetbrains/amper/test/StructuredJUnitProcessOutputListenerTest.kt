@@ -4,6 +4,7 @@
 
 package org.jetbrains.amper.test
 
+import org.jetbrains.amper.events.sink.EventSink
 import org.jetbrains.amper.junit.event.JUnitEventProtocol
 import org.jetbrains.amper.tasks.jvm.StructuredJUnitProcessOutputListener
 import org.jetbrains.amper.testevents.TestDescriptor
@@ -26,7 +27,7 @@ class StructuredJUnitProcessOutputListenerTest {
     @Test
     fun `renders protocol output as test output events`() {
         val renderer = RecordingRenderer()
-        val listener = StructuredJUnitProcessOutputListener(renderer = renderer)
+        val listener = StructuredJUnitProcessOutputListener(eventSink = renderer)
 
         listener.onStdoutLine(JUnitEventProtocol.encode(JUnitEventProtocol.Event.TestStdout("test", "protocol stdout")), pid = 1)
         listener.onStderrLine(JUnitEventProtocol.encode(JUnitEventProtocol.Event.TestStderr("test", "protocol stderr")), pid = 1)
@@ -36,8 +37,8 @@ class StructuredJUnitProcessOutputListenerTest {
 
         assertEquals(
             [
-                TestStdoutEvent(TestId("test"), "protocol stdout"),
-                TestStderrEvent(TestId("test"), "protocol stderr"),
+                TestStdoutEvent(TestId(renderer.runId, "test"), "protocol stdout"),
+                TestStderrEvent(TestId(renderer.runId, "test"), "protocol stderr"),
                 TestStdoutEvent(null, "unattributed stdout"),
                 TestStdoutEvent(null, "regular stdout${System.lineSeparator()}"),
                 TestStderrEvent(null, "regular stderr${System.lineSeparator()}"),
@@ -49,7 +50,7 @@ class StructuredJUnitProcessOutputListenerTest {
     @Test
     fun `preserves a report media type`() {
         val renderer = RecordingRenderer()
-        val listener = StructuredJUnitProcessOutputListener(renderer = renderer)
+        val listener = StructuredJUnitProcessOutputListener(eventSink = renderer)
 
         listener.onStdoutLine(
             JUnitEventProtocol.encode(
@@ -66,7 +67,7 @@ class StructuredJUnitProcessOutputListenerTest {
 
         val expected = [
             TestReportEvent(
-                testId = TestId("test"),
+                testId = TestId(renderer.runId, "test"),
                 key = "attachment",
                 value = "/tmp/result.png",
                 mediaType = "image/png",
@@ -81,9 +82,7 @@ class StructuredJUnitProcessOutputListenerTest {
     @Disabled("Kotlin CLI needs to bootstrap to launch this test correctly. Otherwise, the old version of amper-junit-event-protocol classes added on the runtime take precedence.")
     fun `converts aborted and skipped protocol events`() {
         val renderer = RecordingRenderer()
-        val listener = StructuredJUnitProcessOutputListener(renderer = renderer)
-        val descriptor = TestDescriptor(TestId("test"), TestId("suite"), "Skipped test")
-        val suiteDescriptor = TestDescriptor(TestId("suite"), null, "Skipped suite")
+        val listener = StructuredJUnitProcessOutputListener(eventSink = renderer)
 
         [
             JUnitEventProtocol.Event.SuiteAborted("suite", 10, "suite aborted"),
@@ -98,22 +97,26 @@ class StructuredJUnitProcessOutputListenerTest {
             JUnitEventProtocol.Event.TestSkipped("test", "suite", "Skipped test", null, reason = "test skipped"),
         ].forEach { listener.onStdoutLine(JUnitEventProtocol.encode(it), pid = 1) }
 
+        val descriptor = TestDescriptor(TestId(renderer.runId, "test"), TestId(renderer.runId, "suite"), "Skipped test")
+        val suiteDescriptor = TestDescriptor(TestId(renderer.runId, "suite"), null, "Skipped suite")
         assertEquals(
             [
-                TestSuiteAborted(TestId("suite"), 10.milliseconds, "suite aborted"),
-                TestSuiteSkipped(suiteDescriptor.copy(id = TestId("skippedSuite")), "suite skipped"),
-                TestFinished.Aborted(TestId("test"), 20.milliseconds, "test aborted"),
+                TestSuiteAborted(TestId(renderer.runId, "suite"), 10.milliseconds, "suite aborted"),
+                TestSuiteSkipped(suiteDescriptor.copy(id = TestId(renderer.runId, "skippedSuite")), "suite skipped"),
+                TestFinished.Aborted(TestId(renderer.runId, "test"), 20.milliseconds, "test aborted"),
                 TestSkipped(descriptor, "test skipped"),
             ],
             renderer.events,
         )
     }
 
-    private class RecordingRenderer : TestEventRenderer {
+    private class RecordingRenderer : EventSink<TestEvent> {
         val events: List<TestEvent>
          field = mutableListOf()
 
-        override fun render(event: TestEvent) {
+        val runId get() = events.firstNotNullOf { it.testId }.runId
+
+        override fun emit(event: TestEvent) {
             events += event
         }
     }

@@ -18,7 +18,9 @@ import org.jetbrains.amper.dependency.resolution.attributes.JvmEnvironment
 import org.jetbrains.amper.dependency.resolution.attributes.KotlinNativeTarget
 import org.jetbrains.amper.dependency.resolution.attributes.KotlinPlatformType
 import org.jetbrains.amper.dependency.resolution.attributes.KotlinWasmTarget
+import org.jetbrains.amper.dependency.resolution.attributes.PublishedUsage
 import org.jetbrains.amper.dependency.resolution.attributes.Usage
+import org.jetbrains.amper.dependency.resolution.attributes.publishedVariantName
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.Platform
@@ -28,11 +30,14 @@ import org.jetbrains.amper.maven.publish.PublicationCoordinatesOverrides
 import org.jetbrains.amper.maven.publish.isMultiplatformPublication
 import org.jetbrains.amper.maven.publish.publicationCoordinates
 import org.jetbrains.amper.tasks.MavenPublishable
+import org.jetbrains.amper.tasks.mavenFileName
 import org.jetbrains.amper.tasks.native.cinteropName
+import org.jetbrains.amper.tasks.native.swiftpm.SWIFTPM_METADATA_EXTENSION
 import org.jetbrains.amper.tasks.rootFragment
 import org.jetbrains.gradle.module.metadata.format.AvailableAt
 import org.jetbrains.gradle.module.metadata.format.Component
 import org.jetbrains.gradle.module.metadata.format.CreatedBy
+import org.jetbrains.gradle.module.metadata.format.Dependency
 import org.jetbrains.gradle.module.metadata.format.File
 import org.jetbrains.gradle.module.metadata.format.KotlinToolchain
 import org.jetbrains.gradle.module.metadata.format.Module
@@ -45,11 +50,15 @@ import kotlin.io.path.extension
 import kotlin.io.path.fileSize
 
 /**
- * Suffix is added to the Gradle Metadata variant name.
- * It is an implementation detail and is a subject to change,
- * see https://docs.google.com/document/d/18MsmrX2iYuoKS3HvY-_xnk_SMenLQzSPArj4yuy1Hfw/edit?tab=t.0
+ * The Maven classifier under which the KMP resources archive of a platform is published.
+ * It follows the KGP/CMP convention, e.g. `mylib-wasm-js-1.0-kotlin_resources.kotlin_resources.zip`.
  */
-private const val PUBLISHED_SUFFIX = "-published"
+internal const val KMP_RESOURCES_CLASSIFIER = "kotlin_resources"
+
+/**
+ * The file extension of the published KMP resources archive, following the KGP/CMP convention.
+ */
+internal const val KMP_RESOURCES_EXTENSION = "kotlin_resources.zip"
 
 internal suspend fun generateCommonGradleModuleMetadata(
     module: AmperModule,
@@ -57,6 +66,8 @@ internal suspend fun generateCommonGradleModuleMetadata(
     allMetadataJarPath: Path?,
     allMetadataSourcesJarPath: Path?,
     checksums: Map<String, List<MavenPublishable>>,
+    platformsWithKmpResources: Set<Platform>,
+    swiftPMMetadata: MavenPublishable?,
 ): Path {
     val leafPlatformVariants: List<GradleVariant> = module.leafFragments
         .filterNot { it.isTest }
@@ -68,6 +79,10 @@ internal suspend fun generateCommonGradleModuleMetadata(
 
                 if (module.publishingSettings.publishSources) {
                     add(leafFragment.toGradleMetadataAvailableAtVariant(ResolutionScope.RUNTIME, isSources = true))
+                }
+
+                if (leafFragment.platform in platformsWithKmpResources) {
+                    add(leafFragment.toKmpResourcesAvailableAtVariant())
                 }
             }
         }
@@ -81,10 +96,39 @@ internal suspend fun generateCommonGradleModuleMetadata(
         }
     }
 
-    val variants = allMetadataVariants + leafPlatformVariants
+    val swiftPMVariants = listOfNotNull(swiftPMMetadata?.let { swiftPMDependenciesMetadataVariant(it, checksums) })
+
+    val variants = allMetadataVariants + swiftPMVariants + leafPlatformVariants
 
     return generateGradleModuleFile(variants, Platform.COMMON, module, outputDir)
 }
+
+/**
+ * The Gradle metadata variant that exposes the SwiftPM metadata of this library, as it must appear in the root
+ * publication. Follows the KGP convention.
+ */
+private fun swiftPMDependenciesMetadataVariant(
+    swiftPMMetadata: MavenPublishable,
+    checksums: Map<String, List<MavenPublishable>>,
+): GradleVariant = GradleVariant(
+    name = "swiftPMDependenciesMetadataElements",
+    attributes = mapOf(
+        Category.name to Category.Library.value,
+        Usage.name to Usage.SwiftPMDependenciesMetadata.value,
+    ),
+    files = [
+        File(
+            // Contrary to the other variants, KGP doesn't give this file a name based on the module and version.
+            name = Usage.SwiftPMDependenciesMetadata.value,
+            url = swiftPMMetadata.coordinates.mavenFileName(SWIFTPM_METADATA_EXTENSION),
+            size = swiftPMMetadata.path.fileSize(),
+            sha512 = getCheckSumFor(swiftPMMetadata.path, "sha512", checksums),
+            sha256 = getCheckSumFor(swiftPMMetadata.path, "sha256", checksums),
+            sha1 = getCheckSumFor(swiftPMMetadata.path, "sha1", checksums),
+            md5 = getCheckSumFor(swiftPMMetadata.path, "md5", checksums),
+        )
+    ],
+)
 
 private fun allMetadataVariant(
     module: AmperModule,
@@ -94,9 +138,12 @@ private fun allMetadataVariant(
     val fragments = module.allMetadataFragments().ifEmpty { [module.rootFragment] }
     val dependencies = fragments
         .flatMap { it.classPathForApiMetadata() }
-        .distinct()
         // Dependencies in Gradle module metadata of KMP project are declared in terms of common libraries root coordinates.
-        .map { it.toVariantDependency(Platform.COMMON) }
+        .mapNotNull { it.toVariantDependency(Platform.COMMON) }
+        // Shared fragments overlap ('ios' refines 'apple' refines 'native' refines 'common'), so the same library is
+        // reached through several of them, and distinct notations may map to the very same published coordinates.
+        // KGP declares such a dependency once, and so must we.
+        .distinct()
         .toList()
 
     // Passing Platform.COMMON because
@@ -187,13 +234,6 @@ private fun LeafFragment.toGradleMetadataAvailableAtVariant(
     scope: ResolutionScope,
     isSources: Boolean = false,
 ): GradleVariant {
-    val platformSpecificCoordinates = module.publicationCoordinates(platform)
-
-    val groupId = platformSpecificCoordinates.groupId
-    val artifactId = platformSpecificCoordinates.artifactId
-    val version = platformSpecificCoordinates.version
-        ?: error("Missing 'version' in publishing settings of module '${module.userReadableName}'")
-
     val baseVariant = toBaseGradleVariant(scope, isSources)
 
     return baseVariant.copy(
@@ -203,13 +243,27 @@ private fun LeafFragment.toGradleMetadataAvailableAtVariant(
         dependencies = [],
         dependencyConstraints = [],
         files = [],
-        `available-at` = AvailableAt(
-            url = "../../$artifactId/$version/$artifactId-$version.module",
-            group = groupId,
-            module = artifactId,
-            version = version
-        ),
+        `available-at` = platformSpecificModuleReference(),
         capabilities = [],
+    )
+}
+
+/**
+ * A reference to the platform-specific `.module` file of this fragment's platform, relative to the root publication.
+ */
+private fun LeafFragment.platformSpecificModuleReference(): AvailableAt {
+    val platformSpecificCoordinates = module.publicationCoordinates(platform)
+
+    val groupId = platformSpecificCoordinates.groupId
+    val artifactId = platformSpecificCoordinates.artifactId
+    val version = platformSpecificCoordinates.version
+        ?: error("Missing 'version' in publishing settings of module '${module.userReadableName}'")
+
+    return AvailableAt(
+        url = "../../$artifactId/$version/$artifactId-$version.module",
+        group = groupId,
+        module = artifactId,
+        version = version,
     )
 }
 
@@ -225,9 +279,10 @@ suspend fun generateGradleMetadataForLeafPlatform(
     platform: Platform,
     outputDir: Path,
     checksums: Map<String, List<MavenPublishable>>,
-    platformSpecificArtifact: Path?,
-    platformSpecificCinteropArtifacts: List<Path>,
-    platformSpecificSourcesJar: Path? = null,
+    platformSpecificArtifact: MavenPublishable?,
+    platformSpecificCinteropArtifacts: List<MavenPublishable>,
+    platformSpecificSourcesJar: MavenPublishable?,
+    kmpResourcesArchive: MavenPublishable?,
     overrides: PublicationCoordinatesOverrides,
 ): Path {
     val leafFragment: LeafFragment = module.leafFragments
@@ -238,56 +293,60 @@ suspend fun generateGradleMetadataForLeafPlatform(
         val scopes = getApplicableVariantScopes(leafFragment)
         scopes.forEach { scope ->
             val mainArtifact = platformSpecificArtifact?.toGradleMetadataFile(leafFragment, checksums = checksums)
-            val cinteropArtifacts = platformSpecificCinteropArtifacts.map { it.toGradleMetadataFile(leafFragment, checksums = checksums, isCinterop = true) }
+            val cinteropArtifacts = platformSpecificCinteropArtifacts.map { it.toGradleMetadataFile(leafFragment, checksums = checksums) }
             add(leafFragment.toGradleVariant(scope, isSources = false, listOfNotNull(mainArtifact) + cinteropArtifacts, overrides))
         }
 
         if (module.publishingSettings.publishSources && platformSpecificSourcesJar != null) {
-            // The sources JAR itself must be described here, not the main artifact:
+            // The sources-JAR itself must be described here, not the main artifact:
             // both the file extension and the checksums/size are taken from the described file.
-            val sourcesFile = platformSpecificSourcesJar.toGradleMetadataFile(leafFragment, isSources = true, checksums = checksums)
+            val sourcesFile = platformSpecificSourcesJar.toGradleMetadataFile(leafFragment, checksums = checksums)
             add(leafFragment.toGradleVariant(ResolutionScope.RUNTIME, isSources = true, [ sourcesFile ], overrides))
+        }
+
+        if (kmpResourcesArchive != null) {
+            val archiveFile = kmpResourcesArchive.toKmpResourcesGradleMetadataFile(leafFragment, checksums = checksums)
+            add(leafFragment.toKmpResourcesGradleVariant(archiveFile, overrides))
         }
     }
 
     return generateGradleModuleFile(variants, platform, module, outputDir)
 }
 
-private fun Path.toGradleMetadataFile(
+private fun MavenPublishable.toGradleMetadataFile(
     fragment: LeafFragment,
     checksums: Map<String, List<MavenPublishable>>,
-    isSources: Boolean = false,
-    isCinterop: Boolean = false,
 ): File {
-    val platformSpecificArtifact = this
+    val platformSpecificArtifact = this.path
+    val platformSpecificCoordinates = this.coordinates
+    val isCinterop = platformSpecificCoordinates.isCinteropClassifier
     val module = fragment.module
 
-    val platformSpecificCoordinates = module.publicationCoordinates(fragment.platform)
     val artifactId = platformSpecificCoordinates.artifactId
     val version = platformSpecificCoordinates.version
         ?: error("Missing 'version' in publishing settings of module '${module.userReadableName}'")
+    val classifierSuffix = platformSpecificCoordinates.classifier?.let { "-$it" } ?: ""
+    val extension = platformSpecificArtifact.extension
 
-    val [name, url] = if (fragment.platform == Platform.JVM && !module.isMultiplatformPublication()) {
+    val name = if (fragment.platform == Platform.JVM && !module.isMultiplatformPublication()) {
         // JVM-only publication
-        val sourcesSuffix = if (isSources) "-sources" else ""
-        val artifactFileName = "$artifactId-$version$sourcesSuffix.jar"
-        artifactFileName to artifactFileName
+        "$artifactId-$version$classifierSuffix.$extension"
     } else {
-        val extension = platformSpecificArtifact.extension
         if (isCinterop) {
             // Regular KMP publication of a cinterop klib, follows the KGP naming convention:
             // name 'atomicfu-linuxX64Cinterop-interopMain-0.32.1.klib',
-            // url  'atomicfu-linuxx64-0.32.1-cinterop-interop.klib'.
+            // url 'atomicfu-linuxx64-0.32.1-cinterop-interop.klib'.
             val interopName = platformSpecificArtifact.cinteropName()
-            "${module.userReadableName}-${fragment.name}Cinterop-${interopName}Main-$version.$extension" to
-                    "$artifactId-$version-${platformSpecificArtifact.cinteropClassifier()}.$extension"
+            "${module.userReadableName}-${fragment.name}Cinterop-${interopName}Main-$version.$extension"
         } else {
             // Regular KMP publication
-            val sourcesSuffix = if (isSources) "-sources" else ""
-            "${module.userReadableName}-${fragment.sourceSetName()}-$version$sourcesSuffix.$extension" to
-                    "$artifactId-$version$sourcesSuffix.$extension"
+            "${module.userReadableName}-${fragment.sourceSetName()}-$version$classifierSuffix.$extension"
         }
     }
+
+    // The URL is the artifact's file name in the Maven repository layout, so it must match the name used for the
+    // published file itself, as well as for its checksums and signature.
+    val url = platformSpecificCoordinates.mavenFileName(extension)
 
     return File(
         name = name,
@@ -315,26 +374,132 @@ internal fun Path.cinteropClassifier() = "$CINTEROP_CLASSIFIER_PREFIX${cinteropN
 internal val MavenCoordinates.isCinteropClassifier: Boolean
     get() = classifier?.startsWith(CINTEROP_CLASSIFIER_PREFIX) == true
 
+/**
+ * The Gradle metadata variant that carries the KMP resources archive of this fragment's platform, as it must appear in
+ * the platform-specific `.module` file. Follows the KGP/CMP convention so that Gradle consumers can pick it up.
+ */
+private fun LeafFragment.toKmpResourcesGradleVariant(
+    file: File,
+    overrides: PublicationCoordinatesOverrides,
+): GradleVariant {
+    // Like KGP, we declare the same dependencies as the variant consumers use at runtime so that Gradle consumers can
+    // walk the dependency graph and gather the resources of the transitive dependencies too.
+    // K/Toolchain's own dependency resolution doesn't need them: it gathers the resources along the regular graph.
+    // The RUNTIME scope if this platform has one, the COMPILE scope otherwise
+    val applicableScopes = getApplicableVariantScopes(this)
+    val scope = ResolutionScope.RUNTIME.takeIf { applicableScopes.contains(it) } ?: applicableScopes.first()
+
+    return toBaseKmpResourcesVariant().copy(
+        dependencies = toVariantDependencies(scope, overrides),
+        files = [ file ],
+    )
+}
+
+/**
+ * The KMP resources variant of this fragment's platform, as it must appear in the root publication of a multiplatform
+ * library: it only redirects the consumer to the platform-specific publication.
+ */
+private fun LeafFragment.toKmpResourcesAvailableAtVariant(): GradleVariant =
+    toBaseKmpResourcesVariant().copy(`available-at` = platformSpecificModuleReference())
+
+private fun LeafFragment.toBaseKmpResourcesVariant(): GradleVariant {
+    val resolutionPlatform = platform.toResolutionPlatform()!!
+    val usage = Usage.kmpResourcesUsage(resolutionPlatform)
+        ?: error("Platform $platform doesn't publish its KMP resources in a dedicated variant")
+
+    return GradleVariant(
+        name = publishedVariantName(name, PublishedUsage.RESOURCES),
+        attributes = buildMap {
+            this[Category.name] = Category.Library.value
+            this[DependencyBundling.name] = DependencyBundling.External.value
+            this[JvmEnvironment.name] = JvmEnvironment.fromPlatform(resolutionPlatform).value
+            // Contrary to the other variants, the elements of this one are the resources themselves, not classes.
+            this["org.gradle.libraryelements"] = usage.value
+            this[Usage.name] = usage.value
+            KotlinNativeTarget.fromPlatform(resolutionPlatform)?.also {
+                this[KotlinNativeTarget.name] = it.value
+            }
+            this[KotlinPlatformType.name] = KotlinPlatformType.fromPlatform(resolutionPlatform).value
+            KotlinWasmTarget.fromPlatform(resolutionPlatform)?.also {
+                this[KotlinWasmTarget.name] = it.value
+            }
+        },
+        dependencies = [],
+        dependencyConstraints = [],
+        files = [],
+        `available-at` = null,
+        capabilities = [],
+    )
+}
+
+/**
+ * Describes the KMP resources archive as a file of a Gradle metadata variant.
+ *
+ * The name follows the KGP convention: it is based on the name of the module and doesn't mention the platform (the
+ * platform-specific artifact ID only appears in the [url][File.url], which is the file name in the Maven layout).
+ */
+private fun MavenPublishable.toKmpResourcesGradleMetadataFile(
+    fragment: LeafFragment,
+    checksums: Map<String, List<MavenPublishable>>,
+): File {
+    val version = coordinates.version
+        ?: error("Missing 'version' in publishing settings of module '${fragment.module.userReadableName}'")
+
+    return File(
+        name = "${fragment.module.userReadableName}-$version.$KMP_RESOURCES_EXTENSION",
+        url = coordinates.mavenFileName(KMP_RESOURCES_EXTENSION),
+        size = path.fileSize(),
+        sha512 = getCheckSumFor(path, "sha512", checksums),
+        sha256 = getCheckSumFor(path, "sha256", checksums),
+        sha1 = getCheckSumFor(path, "sha1", checksums),
+        md5 = getCheckSumFor(path, "md5", checksums),
+    )
+}
+
+/**
+ * The dependencies of this fragment as they must be declared in a published Gradle metadata variant of the given
+ * [scope].
+ */
+private fun LeafFragment.toVariantDependencies(
+    scope: ResolutionScope,
+    overrides: PublicationCoordinatesOverrides,
+): List<Dependency> {
+    val [dependencyPlatform, dependencyOverrides] = if (module.isMultiplatformPublication())
+        // KMP project declares dependencies in terms of common libraries root coordinates.
+        Platform.COMMON to null
+    else
+        // non-KMP project declares dependencies in terms of platform-specific coordinates.
+        platform to overrides
+
+    return dependenciesAvailableForConsumer(scope = scope)
+        .mapNotNull { it.toVariantDependency(dependencyPlatform, dependencyOverrides) }
+        // The same dependency may be declared in several fragments of the ancestral path of this fragment (with
+        // different scopes, or implicitly), and distinct notations may map to the very same published coordinates.
+        .distinct()
+        .toList()
+}
+
 private fun LeafFragment.toBaseGradleVariant(
     scope: ResolutionScope,
     isSources: Boolean = false,
 ): GradleVariant {
-    val nameSuffix = when {
-        isSources -> "Sources"
+    val usage = when {
+        isSources -> PublishedUsage.SOURCES
         else -> when (scope) {
-            ResolutionScope.COMPILE -> "Api"
-            ResolutionScope.RUNTIME -> "Runtime"
+            ResolutionScope.COMPILE -> PublishedUsage.API
+            ResolutionScope.RUNTIME -> PublishedUsage.RUNTIME
         }
     }
-    val name =
+    val variantName =
         if (platform == Platform.JVM && !module.isMultiplatformPublication()) {
-            "${nameSuffix.lowercase()}Elements"
+            // Gradle's plain JVM variant names: `apiElements`
+            usage.variantNamePart.replaceFirstChar { it.lowercase() }
         } else {
-            "${name}${nameSuffix}Elements$PUBLISHED_SUFFIX"
+            publishedVariantName(name, usage)
         }
 
     return GradleVariant(
-        name = name,
+        name = variantName,
         attributes = buildMap {
             val resolutionPlatform = platform.toResolutionPlatform()!!
 
@@ -393,22 +558,7 @@ private fun LeafFragment.toGradleVariant(
 
     val baseVariant = toBaseGradleVariant(scope, isSources)
 
-    val dependencies = if (isSources) {
-        []
-    } else {
-        dependenciesAvailableForConsumer(scope = scope)
-            .distinct()
-            .map {
-                val [platform, overrides] = if (module.isMultiplatformPublication())
-                // KMP project declares dependencies in terms of common libraries root coordinates.
-                    Platform.COMMON to null
-                else
-                // non-KMP project declares dependencies in terms of platform-specific coordinates.
-                    platform to overrides
-                it.toVariantDependency(platform, overrides)
-            }
-            .toList()
-    }
+    val dependencies = if (isSources) [] else toVariantDependencies(scope, overrides)
 
     return baseVariant.copy(
         dependencies = dependencies,

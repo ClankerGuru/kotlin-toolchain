@@ -9,6 +9,7 @@ import com.github.ajalt.clikt.core.requireObject
 import com.github.ajalt.clikt.core.terminal
 import com.github.ajalt.mordant.terminal.success
 import org.jetbrains.amper.buildinfo.AmperBuild
+import org.jetbrains.amper.cli.analytics.CliFusReporter
 import org.jetbrains.amper.cli.context.AmperProjectRoot
 import org.jetbrains.amper.cli.context.CliContext
 import org.jetbrains.amper.cli.context.GlobalCliContext
@@ -59,6 +60,7 @@ internal abstract class AmperSubcommand(name: String) : SuspendingCliktCommand(n
                 problemReporter = problemReporter,
             )
         } else {
+            CliFusReporter.setProject(projectContext.projectRoot.path)
             ProjectCliContext(
                 commandName = commandName,
                 projectContext = projectContext,
@@ -90,7 +92,8 @@ internal abstract class AmperSubcommand(name: String) : SuspendingCliktCommand(n
     private fun checkWrapperVersionConsistency(projectRoot: AmperProjectRoot) {
         val projectWrapperVersion = AmperWrapperData.parseFromProjectRoot(projectRoot.path)?.version ?: return
 
-        if (projectWrapperVersion != AmperBuild.mavenVersion) {
+        val runningFromSources = System.getenv("KOTLIN_FROM_SOURCES")?.toBooleanStrictOrNull()
+        if (projectWrapperVersion != AmperBuild.mavenVersion && runningFromSources != true) {
             logger.warn(
                 "Running Kotlin CLI version (${AmperBuild.mavenVersion}) is different from " +
                         "the project wrapper version (${projectWrapperVersion}). " +

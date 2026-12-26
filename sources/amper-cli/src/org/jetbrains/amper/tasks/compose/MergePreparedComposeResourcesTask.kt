@@ -4,46 +4,45 @@
 
 package org.jetbrains.amper.tasks.compose
 
-import org.jetbrains.amper.BuildPrimitives
 import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.engine.ExecutionPool
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
+import org.jetbrains.amper.frontend.FragmentDependencyType
 import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.tasks.artifacts.PureArtifactTaskBase
 import org.jetbrains.amper.tasks.artifacts.Selectors
 import org.jetbrains.amper.tasks.artifacts.api.Quantifier
-import kotlin.io.path.createDirectories
-import kotlin.io.path.div
-import kotlin.io.path.isDirectory
 
 class MergePreparedComposeResourcesTask(
     buildOutputRoot: AmperBuildOutputRoot,
     incrementalCache: IncrementalCache,
-    fragment: LeafFragment,
-    packagingDir: String,
+    private val fragment: LeafFragment,
 ) : PureArtifactTaskBase(buildOutputRoot, incrementalCache, "compose resources > merging") {
-    private val packagingDir by extraInput(packagingDir)
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
+
+    private val packagingDir by extraInput(fragment.module.composeResourcesPackagingDir())
 
     private val preparedDirs by Selectors.fromFragmentWithDependencies(
         type = PreparedComposeResourcesDirArtifact::class,
         fragment = fragment,
         quantifier = Quantifier.AtLeastOne,
+        // Only the fragments this compilation refines contribute here. The main fragments a test compilation
+        // befriends are packaged by the main compilation, and a test fragment refines no main fragment, so resources
+        // shared by both would be reported as an unresolvable conflict.
+        dependencyType = FragmentDependencyType.REFINE,
     )
 
     private val mergedPreparedDir by MergedPreparedComposeResourcesDirArtifact(
-        buildOutputRoot, module = fragment.module, platform = fragment.platform,
+        buildOutputRoot, module = fragment.module, platform = fragment.platform, isTest = fragment.isTest,
     )
 
-    override suspend fun run(executionContext: TaskGraphExecutionContext) {
-        val existingPreparedDirs = preparedDirs.filter { it.preparedPath.isDirectory() }
-        if (existingPreparedDirs.isNotEmpty()) {
-            val outputPath = mergedPreparedDir.path / packagingDir
-            for (preparedDir in existingPreparedDirs) {
-                BuildPrimitives.copy(
-                    from = preparedDir.preparedPath,
-                    to = outputPath.createDirectories(),
-                )
-            }
-        }
+    override suspend fun runIncrementally(executionContext: TaskGraphExecutionContext) {
+        packageComposeResourcesHierarchy(
+            fragments = preparedDirs.fragmentComposeResources(),
+            outputDir = mergedPreparedDir.path,
+            packagingDir = packagingDir,
+        )
     }
 }

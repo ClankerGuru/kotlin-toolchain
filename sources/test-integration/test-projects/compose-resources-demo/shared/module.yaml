@@ -4,6 +4,9 @@ product:
 
 aliases:
   - nonAndroid: [ jvm, iosArm64, iosSimulatorArm64 ]
+  # This alias crosses the natural hierarchy on purpose: it makes the refinement graph of the iosArm64 compilation
+  # a diamond rather than a chain, which is where merging Compose resources by distance to the leaf fragment breaks.
+  - androidAndIosArm64: [ android, iosArm64 ]
 
 settings:
   compose:
@@ -11,6 +14,10 @@ settings:
     resources:
       packageName: com.example.gen
       exposedAccessors: true
+  publishing:
+    enabled: true
+    group: org.example
+    version: 1.0.0
 
 dependencies:
   - $compose.material3
@@ -22,3 +29,5 @@ dependencies@jvm:
 
 test-dependencies@jvm:
   - $compose.uiTest
+  # reading the system environment (locale, theme) of the resources needs the native part of Skiko on some OSes
+  - $compose.desktop.currentOs

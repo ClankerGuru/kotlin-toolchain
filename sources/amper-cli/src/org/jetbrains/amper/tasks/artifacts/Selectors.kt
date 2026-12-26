@@ -4,14 +4,14 @@
 
 package org.jetbrains.amper.tasks.artifacts
 
-import org.jetbrains.amper.core.AmperUserCacheRoot
 import org.jetbrains.amper.dependency.resolution.ResolutionScope
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
+import org.jetbrains.amper.frontend.FragmentDependencyType
 import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.allFragmentDependencies
-import org.jetbrains.amper.incrementalcache.IncrementalCache
+import org.jetbrains.amper.frontend.dr.resolver.ModuleDependencies
 import org.jetbrains.amper.tasks.artifacts.api.ArtifactSelector
 import org.jetbrains.amper.tasks.artifacts.api.ArtifactType
 import org.jetbrains.amper.tasks.artifacts.api.Quantifier
@@ -46,15 +46,17 @@ object Selectors {
     }
 
     /**
-     * From the [fragment] and the fragments it refines.
+     * From the [fragment] and the fragments it depends on, following only the links of type [dependencyType] when
+     * one is given (all of them otherwise).
      */
     fun <T : FragmentScopedArtifact, Q : Quantifier.Multiple> fromFragmentWithDependencies(
         type: KClass<T>,
         fragment: Fragment,
         quantifier: Q,
+        dependencyType: FragmentDependencyType? = null,
     ): ArtifactSelector<T, Q> {
         val dependencies by lazy {
-            fragment.allFragmentDependencies(includeSelf = true).toSet()
+            fragment.allFragmentDependencies(includeSelf = true, dependencyType = dependencyType).toSet()
         }
         return ArtifactSelector(
             type = ArtifactType(type),
@@ -90,14 +92,14 @@ object Selectors {
     /**
      * From the [module] only that matches [platform], [isTest].
      */
-    // TODO Should introduce `SingleOrNone` quantifier.
-    fun <T : CompilationScopedArtifact> fromModuleOnly(
+    fun <T : CompilationScopedArtifact, Q : Quantifier> fromModuleOnly(
         type: KClass<T>,
         module: AmperModule,
         isTest: Boolean,
         platform: Platform,
+        quantifier: Q,
         additionalFilter: (CompilationScopedArtifact) -> Boolean = { true },
-    ): ArtifactSelector<T, Quantifier.AnyOrNone> {
+    ): ArtifactSelector<T, Q> {
         return ArtifactSelector(
             type = ArtifactType(type),
             predicate = {
@@ -106,7 +108,7 @@ object Selectors {
                         it.isTest == isTest && additionalFilter(it)
             },
             description = "from module ${module.userReadableName} with platform $platform and its dependencies",
-            quantifier = Quantifier.AnyOrNone,
+            quantifier = quantifier,
         )
     }
 
@@ -116,18 +118,16 @@ object Selectors {
     fun <T : CompilationScopedArtifact, Q : Quantifier.Multiple> fromModuleWithDependencies(
         type: KClass<T>,
         leafFragment: LeafFragment,
-        userCacheRoot: AmperUserCacheRoot,
-        incrementalCache: IncrementalCache,
+        moduleDependencies: ModuleDependencies,
         quantifier: Q,
         includeSelf: Boolean = true,
         additionalFilter: (CompilationScopedArtifact) -> Boolean = { true },
     ): ArtifactSelector<T, Q> = fromModuleWithDependencies(
         type = type,
         module = leafFragment.module,
+        moduleDependencies = moduleDependencies,
         platform = leafFragment.platform,
         isTest = leafFragment.isTest,
-        userCacheRoot = userCacheRoot,
-        incrementalCache = incrementalCache,
         quantifier = quantifier,
         includeSelf = includeSelf,
         additionalFilter = additionalFilter,
@@ -141,24 +141,22 @@ object Selectors {
     fun <T : CompilationScopedArtifact, Q : Quantifier.Multiple> fromModuleWithDependencies(
         type: KClass<T>,
         module: AmperModule,
+        moduleDependencies: ModuleDependencies,
         platform: Platform,
         isTest: Boolean,
-        userCacheRoot: AmperUserCacheRoot,
-        incrementalCache: IncrementalCache,
         quantifier: Q,
         includeSelf: Boolean = true,
         additionalFilter: (CompilationScopedArtifact) -> Boolean = { true },
     ): ArtifactSelector<T, Q> {
         require(platform.isLeaf) { "Leaf platform required, got $platform" }
+        require(module == moduleDependencies.module) { "Module dependencies doesn't belong to the given module" }
         val modules = buildSet {
             if (includeSelf) add(module)
             addAll(
-                module.getModuleDependencies(
+                moduleDependencies.getModuleDependencies(
                     isTest = isTest,
                     platform = platform,
                     dependencyReason = ResolutionScope.RUNTIME,
-                    userCacheRoot = userCacheRoot,
-                    incrementalCache = incrementalCache
                 )
             )
         }

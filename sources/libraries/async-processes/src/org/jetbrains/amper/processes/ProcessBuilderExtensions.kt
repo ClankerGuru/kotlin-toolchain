@@ -37,7 +37,7 @@ import kotlin.contracts.contract
  *
  * @return the exit code of the process
  */
-internal suspend fun <R : ProcessResult> ProcessBuilder.run(
+suspend fun <R : ProcessResult> ProcessBuilder.run(
     outputMode: ProcessOutputMode<R>,
     input: ProcessInput,
     onStart: (pid: Long) -> Unit = {},
@@ -65,7 +65,7 @@ internal suspend fun <R : ProcessResult> ProcessBuilder.run(
             val exitCode = if (outputMode is ProcessOutputMode.Listen) {
                 process.awaitListening(outputMode.listener)
             } else {
-                process.onExit().await().exitValue()
+                process.onExit().await().exitValue().let(::ExitCode)
             }
             outputMode.refineResult(
                 SimpleProcessResult(

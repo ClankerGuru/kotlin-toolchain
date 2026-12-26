@@ -6,10 +6,12 @@ package org.jetbrains.amper.frontend.schema
 
 import org.jetbrains.amper.frontend.helpers.FrontendTestCaseBase
 import org.jetbrains.amper.frontend.helpers.aomTest
+import org.junit.jupiter.api.Tag
 import kotlin.io.path.Path
 import kotlin.io.path.div
 import kotlin.test.Test
 
+@Tag("gold-file")
 internal class TemplatesTest : FrontendTestCaseBase(Path("testResources") / "templates") {
 
     @Test
@@ -34,5 +36,13 @@ internal class TemplatesTest : FrontendTestCaseBase(Path("testResources") / "tem
     @Test
     fun `empty apply list file`() {
         aomTest("templates-empty-apply")
+    }
+
+    @Test
+    fun `apply pointing to a directory is reported as unresolved template`() {
+        aomTest(
+            "templates-apply-directory",
+            expectedError = "Cannot find template file `templates-apply-directory-dir`",
+        )
     }
 }

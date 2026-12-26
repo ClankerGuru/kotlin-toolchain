@@ -1,16 +1,19 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.tasks.artifacts
 
+import org.apache.maven.artifact.versioning.ComparableVersion
 import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.Platform
+import org.jetbrains.amper.frontend.schema.KotlinVersion
 import org.jetbrains.amper.stdlib.io.path.listDirectoryEntriesIfExistsOrEmpty
 import org.jetbrains.amper.tasks.ProjectTasksBuilder.Companion.testSuffix
 import org.jetbrains.amper.tasks.artifacts.api.Artifact
+import org.jetbrains.amper.tasks.native.NativeCInteropGenerateKlibTask
 import java.io.Serializable
 import java.nio.file.Path
 import kotlin.io.path.div
@@ -56,16 +59,6 @@ abstract class FragmentScopedArtifact(
 }
 
 /**
- * An artifact is associated with a [module].
- */
-abstract class ModuleScopedArtifact(
-    buildOutputRoot: AmperBuildOutputRoot,
-    val module: AmperModule,
-) : ArtifactBase(buildOutputRoot) {
-    override fun idComponents() = [module.userReadableName]
-}
-
-/**
  * An artifact is associated with a module, leaf platform, and test modifier.
  * Basically, it is bound to the compilation for the specified leaf fragment.
  */
@@ -105,11 +98,19 @@ open class JvmResourcesDirArtifact(
 /**
  * Cinterop .def file.
  */
-open class CinteropDefFileArtifact(
+open class CinteropDefFileArtifact internal constructor(
     buildOutputRoot: AmperBuildOutputRoot,
     fragment: Fragment,
     override val conventionPath: Path? = null,
-) : FragmentScopedArtifact(buildOutputRoot, fragment)
+    internal val recommendedKotlinCompilerVersionOnFailingCinterop: KotlinVersion? = null,
+    internal val macroNamesCollectingMode: NativeCInteropGenerateKlibTask.MacroNamesCollectingMode? = null,
+) : FragmentScopedArtifact(buildOutputRoot, fragment) {
+    constructor(
+        buildOutputRoot: AmperBuildOutputRoot,
+        fragment: Fragment,
+        conventionPath: Path? = null,
+    ) : this(buildOutputRoot, fragment, conventionPath, null)
+}
 
 /**
  * A directory that contains compiled cinterop `.klib` files.

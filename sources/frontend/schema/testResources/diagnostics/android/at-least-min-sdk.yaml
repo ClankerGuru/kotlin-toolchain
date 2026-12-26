@@ -2,6 +2,7 @@ product: android/app
 
 settings:
   android:
+    applicationId: org.example.app
     minSdk: 30
     compileSdk: <![Error] Version for `compileSdk` (29) should be at least `minSdk` version (30)!>29<!>
     targetSdk: 31

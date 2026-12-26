@@ -6,7 +6,7 @@ hide:
 
 <div class="hero" markdown>
 
-<h1>The Kotlin Toolchain</h1>
+<h1>Kotlin Toolchain</h1>
 
 <p class="tagline">
 A unified entry point into Kotlin. 
@@ -20,25 +20,15 @@ applications with a simple declarative configuration.
 
 ### :octicons-terminal-16: Command Line
 
-<div class="method-label">via SDKMAN</div>
+<div class="method-label">Install the CLI</div>
+
+--8<-- "includes/cli-install.md"
+
+<div class="method-label">Create your first project</div>
 
 ```shell
-sdk install kotlintoolchain
+kotlin new
 ```
-
-<div class="method-label">or via installer script</div>
-
-=== ":material-apple: macOS / :material-linux: Linux"
-
-    ```shell
-    curl -fsSL https://kotl.in/install.sh | sh
-    ```
-
-=== ":material-microsoft-windows: Windows"
-
-    ```powershell
-    powershell -ExecutionPolicy ByPass -c "irm 'https://kotl.in/install.ps1' | iex"
-    ```
 
 <div class="card-footer" markdown>
 [:octicons-arrow-right-16: CLI documentation](cli/index.md)
@@ -50,7 +40,7 @@ sdk install kotlintoolchain
 
 ### :intellij-jetbrains: IntelliJ IDEA
 
-Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850-kotlin-toolchain/) in IntelliJ IDEA 2026.1.2+
+Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850-kotlin-toolchain/) in IntelliJ IDEA 2026.2.3+
 
 **File → New → Project → Kotlin**
 
@@ -105,6 +95,8 @@ Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850
           - //shared
 
         settings:
+          android:
+            applicationId: com.example.app
           compose: enabled
         ```
 
@@ -124,12 +116,13 @@ Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850
     # Produce a shared library for the JVM, Android, and iOS platforms:
     product:
       type: kmp/lib
-      platforms: [jvm, android, iosArm64, iosSimulatorArm64, iosX64]
+      platforms: [jvm, android, iosArm64, iosSimulatorArm64]
 
     # Shared Compose dependencies:
     dependencies:
       - $compose.foundation: exported
       - $compose.material3: exported
+      - $kotlin.serialization.json
 
     # Android-only dependencies
     dependencies@android:
@@ -140,7 +133,7 @@ Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850
     settings:
       # Enable Kotlin serialization
       kotlin:
-        serialization: json
+        serialization: enabled
 
       # Enable the Compose Multiplatform framework
       compose: enabled
@@ -156,7 +149,7 @@ Install the [Kotlin Toolchain plugin](https://plugins.jetbrains.com/plugin/31850
 
 The Kotlin Toolchain is [Alpha](https://kotlinlang.org/docs/components-stability.html#stability-levels-explained). We'd love your feedback!
 
-[:jetbrains-youtrack: Report an issue](https://youtrack.jetbrains.com/newIssue?project=AMPER){ .md-button }
+[:jetbrains-youtrack: Report an issue](https://youtrack.jetbrains.com/newIssue?project=KTC){ .md-button }
 [:material-slack: Join Slack](https://kotlinlang.slack.com/archives/C062WG3A7T8){ .md-button }
 
 </div>

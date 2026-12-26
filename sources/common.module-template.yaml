@@ -25,8 +25,8 @@ repositories:
     url: https://repo.gradle.org/gradle/libs-releases
   - id: teamcity-repository
     url: https://cache-redirector.jetbrains.com/download.jetbrains.com/teamcity-repository
-  - id: amper-compose-hot-reload
-    url: https://packages.jetbrains.team/maven/p/amper/compose-hot-reload
+  - id: product-analytics
+    url: https://cache-redirector.jetbrains.com/packages.jetbrains.team/maven/p/apl/product-analytics-platform-public
 
 settings:
   publishing:
@@ -35,7 +35,7 @@ settings:
     publishSources: true
 
   kotlin:
-    version: 2.4.0
+    version: 2.4.21
     progressiveMode: true
     freeCompilerArgs:
       - -Wextra
@@ -55,16 +55,23 @@ settings:
       - kotlin.io.path.ExperimentalPathApi
       - kotlin.time.ExperimentalTime
   jvm:
-    release: 21
+    jdk: # We match the JRE from the wrapper
+      version: 25
+      distributions: [ zulu ]
     test:
       junitPlatformVersion: 6.0.3 # Keep it aligned with JUnit libs in our catalog
       extraEnvironment:
         KOTLIN_DEFAULT_MAVEN_CENTRAL_URL: https://cache-redirector.jetbrains.com/kotlin/repo1.maven.org/maven2
+        # Playwright's default mirrors include playwright.download.prss.microsoft.com, which TC agents can't resolve
+        PLAYWRIGHT_DOWNLOAD_HOST: https://cache-redirector.jetbrains.com/playwright.azureedge.net
   java:
     compileIncrementally: false # Disabled because of AMPER-4868
   internal:
     excludeDependencies:
       - com.intellij.platform:kotlinx-coroutines-core-jvm
+      # They probably moved this dependency into another coordinates
+      - org.jetbrains.intellij.deps.kotlinx:kotlinx-coroutines-core-jvm
+
 
       # This legacy ASM library (org.objectweb.asm.* as in ASM 3.x, where ClassVisitor is an interface) is pulled
       # transitively via:

@@ -10,18 +10,15 @@ import org.jetbrains.amper.cli.context.AmperProjectTempRoot
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.telemetry.setProcessResultAttributes
 import org.jetbrains.amper.cli.userReadableError
-import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.downloader.Downloader
 import org.jetbrains.amper.frontend.AmperModule
+import org.jetbrains.amper.frontend.schema.KotlinVersion
 import org.jetbrains.amper.jdk.provisioning.Jdk
-import org.jetbrains.amper.jdk.provisioning.JdkProvider
-import org.jetbrains.amper.jvm.getDefaultJdk
+import org.jetbrains.amper.jdk.provisioning.majorVersion
 import org.jetbrains.amper.kotlin.native.KonanDistribution
-import org.jetbrains.amper.kotlin.native.downloadAndExtractKotlinNative
 import org.jetbrains.amper.problems.reporting.ProblemReporter
 import org.jetbrains.amper.processes.ArgsMode
-import org.jetbrains.amper.processes.LoggingProcessOutputListener
 import org.jetbrains.amper.processes.ProcessResult
+import org.jetbrains.amper.processes.output.ProcessOutputListener
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.processes.runJava
 import org.jetbrains.amper.telemetry.setListAttribute
@@ -29,25 +26,9 @@ import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
 import org.jetbrains.amper.util.ShellQuoting
 import org.slf4j.LoggerFactory
+import java.nio.file.Path
 import kotlin.io.path.div
 import kotlin.io.path.pathString
-
-context(_: ProblemReporter)
-suspend fun downloadNativeCompiler(
-    kotlinVersion: String,
-    userCacheRoot: AmperUserCacheRoot,
-    jdkProvider: JdkProvider,
-): KotlinNativeCompiler {
-    // TODO: Should we use KONAN_DATA_DIR here and elsewhere instead of Amper user cache folder?
-    //  (as well as for the location of downloading compiler distribution itself.
-    //  See AMPER-5319.
-    val konanDistribution = Downloader.downloadAndExtractKotlinNative(kotlinVersion, userCacheRoot)
-        ?: error("kotlin native compiler is not available for the current platform")
-
-    // According to the Kotlin/Native team, no special requirements for this JDK, but they mostly test with 11.
-    val jdk = jdkProvider.getDefaultJdk()
-    return KotlinNativeCompiler(konanDistribution, jdk)
-}
 
 class KotlinNativeCompiler(
     val konanDistribution: KonanDistribution,
@@ -57,6 +38,10 @@ class KotlinNativeCompiler(
         private val logger = LoggerFactory.getLogger(KotlinNativeCompiler::class.java)
     }
 
+    private val compilerWorkingDir: Path
+        get() = konanDistribution.homeDir
+
+    context(problemReporter: ProblemReporter)
     suspend fun compile(
         processRunner: ProcessRunner,
         args: List<String>,
@@ -71,50 +56,77 @@ class KotlinNativeCompiler(
                 logger.debug("konanc ${ShellQuoting.quoteArgumentsPosixShellWay(args)}")
 
                 withKotlinCompilerArgFile(args, tempRoot) { argFile ->
-                    val result = runNativeCompilerCommandImpl(
+                    runNativeCompilerCommand(
+                        span = span,
+                        moniker = "native compilation",
                         processRunner = processRunner,
                         programArgs = listOf("konanc", "@${argFile}"),
-                        argsMode = ArgsMode.ArgFile(tempRoot = tempRoot)
+                        argsMode = ArgsMode.ArgFile(tempRoot = tempRoot),
+                        outputListener = ProblemReportingCompilerOutputListener(
+                            reporter = problemReporter,
+                            moduleName = module.userReadableName,
+                            workingDir = compilerWorkingDir,
+                            logger = logger,
+                        ),
                     )
-                    processNativeCompilerCommandResult(span, result, "native compilation")
                 }
             }
     }
 
+    context(problemReporter: ProblemReporter)
     suspend fun cinterop(
         processRunner: ProcessRunner,
         args: List<String>,
+        module: AmperModule,
     ) {
         spanBuilder("cinterop")
             .setListAttribute("args", args)
             .setAttribute("version", konanDistribution.kotlinVersion)
             .use { span ->
                 logger.debug("cinterop ${ShellQuoting.quoteArgumentsPosixShellWay(args)}")
-                val result = runNativeCompilerCommandImpl(
+                runNativeCompilerCommand(
+                    span = span,
+                    moniker = "cinterop",
                     processRunner = processRunner,
                     programArgs = listOf("cinterop") + args,
                     argsMode = ArgsMode.CommandLine,
+                    // cinterop doesn't use the Kotlin compiler message format, so it needs a dedicated listener
+                    outputListener = CInteropOutputListener(
+                        reporter = problemReporter,
+                        moduleName = module.userReadableName,
+                        logger = logger,
+                    ),
                 )
-                processNativeCompilerCommandResult(span, result, "cinterop")
             }
     }
 
-    private fun processNativeCompilerCommandResult(
+    private suspend fun runNativeCompilerCommand(
         span: Span,
-        result: ProcessResult.WithStderr,
-        moniker: String
+        moniker: String,
+        processRunner: ProcessRunner,
+        programArgs: List<String>,
+        argsMode: ArgsMode,
+        outputListener: ErrorCountingOutputListener,
     ) {
+        val result = runNativeCompilerCommandImpl(
+            processRunner = processRunner,
+            programArgs = programArgs,
+            argsMode = argsMode,
+            outputListener = outputListener,
+        )
+
         // TODO this is redundant with the java span of the external process run. Ideally, we
         //  should extract higher-level information from the raw output and use that in this span.
         span.setProcessResultAttributes(result)
 
-        if (result.exitCode != 0) {
-            val errors = result.stderr
-                .lines()
-                .filter { it.startsWith("error: ") || it.startsWith("exception: ") }
-                .joinToString("\n")
-            val errorsPart = if (errors.isNotEmpty()) ":\n\n$errors" else ""
-            userReadableError("$moniker failed$errorsPart")
+        if (result.exitCode.value != 0) {
+            val errorCount = outputListener.errorCount
+            if (errorCount > 0) {
+                val errorsWord = if (errorCount == 1) "error" else "errors"
+                userReadableError("$moniker failed with $errorCount $errorsWord (see above)")
+            } else {
+                userReadableError("$moniker failed with exit code ${result.exitCode} (see the logs above)")
+            }
         }
     }
 
@@ -122,14 +134,15 @@ class KotlinNativeCompiler(
         processRunner: ProcessRunner,
         programArgs: List<String>,
         argsMode: ArgsMode,
-    ): ProcessResult.WithStderr {
+        outputListener: ProcessOutputListener,
+    ): ProcessResult {
         // We call konanc via java because the konanc command line doesn't support spaces in paths:
         // https://youtrack.jetbrains.com/issue/KT-66952
 
         // TODO in the future we'll switch to kotlin tooling api and remove this raw java exec anyway
         return processRunner.runJava(
             jdk = jdk,
-            workingDir = konanDistribution.homeDir,
+            workingDir = compilerWorkingDir,
             mainClass = "org.jetbrains.kotlin.cli.utilities.MainKt",
             classpath = listOf(
                 konanDistribution.konanLibDir / "kotlin-native-compiler-embeddable.jar",
@@ -138,14 +151,23 @@ class KotlinNativeCompiler(
             programArgs = programArgs,
             argsMode = argsMode,
             // JVM args partially copied from <kotlinNativeHome>/bin/run_konan
-            jvmArgs = listOf(
-                "-ea",
-                "-Xmx3G",
-                "-XX:TieredStopAtLevel=1",
-                "-Dfile.encoding=UTF-8",
-                "-Dkonan.home=${konanDistribution.homeDir.pathString}",
-            ),
-            outputMode = ProcessOutputMode.listenAndCaptureStderr(LoggingProcessOutputListener(logger)),
+            jvmArgs = buildList {
+                add("-ea")
+                add("-Xmx3G")
+                add("-XX:TieredStopAtLevel=1")
+                add("-Dfile.encoding=UTF-8")
+                add("-Dkonan.home=${konanDistribution.homeDir.pathString}")
+                if (jdk.majorVersion >= 24) {
+                    // The native compiler needs native access for some of its business:
+                    // "java.lang.System::load has been called by kotlinx.cinterop.JvmUtilsKt"
+                    add("--enable-native-access=ALL-UNNAMED")
+                }
+                // Unsafe usages were removed in Kotlin 2.4.0
+                if (jdk.majorVersion >= 24 && KotlinVersion(konanDistribution.kotlinVersion).hasSunMiscUnsafeUsages()) {
+                    add("--sun-misc-unsafe-memory-access=allow")
+                }
+            },
+            outputMode = ProcessOutputMode.listen(outputListener),
         )
     }
 }

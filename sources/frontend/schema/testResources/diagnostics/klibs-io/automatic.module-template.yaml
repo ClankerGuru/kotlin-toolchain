@@ -1,0 +1,4 @@
+settings:
+  publishing:
+    mavenCentral:
+      notifyKlibsIo: true

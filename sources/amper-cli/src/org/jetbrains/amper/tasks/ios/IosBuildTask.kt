@@ -4,88 +4,76 @@
 
 package org.jetbrains.amper.tasks.ios
 
+import com.github.ajalt.mordant.terminal.Terminal
 import com.jetbrains.cidr.xcode.frameworks.buildSystem.BuildSettingNames
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import org.jetbrains.amper.ProcessRunner
-import org.jetbrains.amper.cli.context.ProjectCliContext
-import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
 import org.jetbrains.amper.core.AmperUserCacheRoot
-import org.jetbrains.amper.core.downloader.Downloader
-import org.jetbrains.amper.core.extract.extractFileToCacheLocation
 import org.jetbrains.amper.engine.BuildTask
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.ExecutionPool
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
-import org.jetbrains.amper.engine.requireSingleDependency
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.frontend.isDescendantOf
-import org.jetbrains.amper.processes.LoggingProcessOutputListener
-import org.jetbrains.amper.processes.output.ProcessOutputListener
-import org.jetbrains.amper.processes.output.ProcessOutputMode
-import org.jetbrains.amper.processes.pipe.ProcessPipe
-import org.jetbrains.amper.processes.runProcess
-import org.jetbrains.amper.system.info.Arch
 import org.jetbrains.amper.tasks.TaskOutputRoot
 import org.jetbrains.amper.tasks.TaskResult
-import org.jetbrains.amper.telemetry.setListAttribute
-import org.jetbrains.amper.telemetry.spanBuilder
-import org.jetbrains.amper.telemetry.use
+import org.jetbrains.amper.tasks.native.swiftpm.clangArch
+import org.jetbrains.amper.tasks.native.swiftpm.xcodebuildPlatform
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
-import java.nio.file.attribute.PosixFilePermission
-import kotlin.io.path.absolutePathString
-import kotlin.io.path.bufferedWriter
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
-import kotlin.io.path.getPosixFilePermissions
-import kotlin.io.path.isExecutable
-import kotlin.io.path.pathString
-import kotlin.io.path.setPosixFilePermissions
 
-class IosBuildTask(
+class IosBuildTask internal constructor(
     override val platform: Platform,
     override val module: AmperModule,
     override val buildType: BuildType,
     private val taskOutputPath: TaskOutputRoot,
-    override val taskName: TaskName,
+    override val taskName: Name,
     private val userCacheRoot: AmperUserCacheRoot,
     private val processRunner: ProcessRunner,
-) : BuildTask {
+    private val terminal: Terminal,
+    private val buildSettingsResolution: XcodeBuildSettingsResolution,
+    private val preBuildDependency: TaskDependency<IosPreBuildTask.Result>,
+    private val xcodeEnvironmentDependency: TaskDependency<XcodeEnvironmentTask.Result>,
+    private val buildSettingsDependency: TaskDependency<ManageXCodeProjectTask.Result>?,
+) : BuildTask<IosBuildTask.Result> {
+
     init {
         require(platform.isDescendantOf(Platform.IOS)) { "Invalid iOS platform: $platform" }
     }
+
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.CpuIntensive
 
     override val isTest: Boolean
         get() = false
 
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        val projectInitialInfo = dependenciesResult.requireSingleDependency<ManageXCodeProjectTask.Result>()
-        val prebuildResult = dependenciesResult.requireSingleDependency<IosPreBuildTask.Result>()
-        val xcodeSettings = projectInitialInfo.getResolvedXcodeSettings(buildType)
+    override suspend fun run(): Result = context(
+        xcodeEnvironmentDependency.result.environment,
+    ) {
+        val prebuildResult = preBuildDependency.result
+        val settings = buildSettingsResolution.getResolver(buildType, buildSettingsDependency)
 
         val workingDir = taskOutputPath.path.createDirectories()
-        val derivedDataPath = workingDir / "derivedData"
-        val objRootPath = workingDir / "tmp"
-        val symRootPath = workingDir / "bin"
+        val dirs = XcodebuildDirs(workingDir)
 
         val xcodebuildArgs = buildList {
-            this += "xcrun"
-            this += "xcodebuild"
-            this += "-project"; this += projectInitialInfo.projectDir.pathString
-            this += "-scheme"; this += projectInitialInfo.targetName
-            this += "-configuration"; this += buildType.name
-            this += "-arch"; this += platform.architecture
-            this += "-derivedDataPath"; this += derivedDataPath.pathString
-            this += "-sdk"; this += platform.sdk
-            this += "${BuildSettingNames.OBJROOT}=${objRootPath.pathString}"
-            this += "${BuildSettingNames.SYMROOT}=${symRootPath.pathString}"
-            this += "KOTLIN_CLI_WRAPPER_PATH=${ProjectCliContext.wrapperScriptPath.absolutePathString()}"
-            if (!platform.isIosSimulator && !xcodeSettings.hasTeamId && !xcodeSettings.isSigningDisabled) {
+            addAll(xcodebuildCommonAppArgs(module, platform, buildType, dirs))
+            addAll(xcodebuildBuildRootArgs(dirs))
+            if (platform.isIosSimulator) {
+                // Constrain built architectures to avoid universal simulator build
+                this +="${BuildSettingNames.ARCHS}=${platform.clangArch}"
+            }
+            val hasTeamId = !settings.developmentTeam.isNullOrBlank()
+            val isSigningDisabled = settings.codeSigningAllowed == "NO"
+            if (!platform.isIosSimulator && !hasTeamId && !isSigningDisabled) {
                 logger.warn("`DEVELOPMENT_TEAM` build setting is not detected in the Xcode project. " +
                         "Adding `CODE_SIGNING_ALLOWED=NO` to disable signing. " +
                         "You can still sign the app manually later.")
@@ -94,94 +82,35 @@ class IosBuildTask(
             this += "build"
         }
 
-        coroutineScope {
-            val executable = prepareLogParsingUtility()
-            val fullXcodebuildLog = taskOutputPath.path / "xcodebuild.log"
-            val pipe = ProcessPipe(
-                includeStderr = true,
-                eavesDroppingListener = FileLoggingProcessOutputListener(fullXcodebuildLog),
-            )
-
-            logger.info("Using xcbeautify ($XCBEAUTIFY_VERSION) to parse xcodebuild output.")
-
-            // Need to launch log parser in parallel
-            val parserProcessJob = launch {
-                runProcess(
-                    workingDir = workingDir,
-                    command = listOf(
-                        executable.pathString,
-                        "--disable-logging", // disable big version banner - we do it ourselves
-                    ),
-                    outputMode = ProcessOutputMode.listen(LoggingProcessOutputListener(logger)),
-                    input = pipe,
-                )
-            }
-
-            spanBuilder("xcodebuild")
-                .setAmperModule(module)
-                .setListAttribute("args", xcodebuildArgs)
-                .use { span ->
-                    val result = processRunner.runProcess(
-                        workingDir = workingDir,
-                        command = xcodebuildArgs,
-                        span = span,
-                        environment = mapOf(
-                            IosPreBuildTask.Result.ENV_JSON_NAME to Json.encodeToString(prebuildResult),
-                        ),
-                        outputMode = pipe,
-                    )
-
-                    // Ensure the parser is done to avoid putting the final log entries into the middle of the log
-                    parserProcessJob.join()
-
-                    logger.info("Full xcodebuild log can be found at file://${fullXcodebuildLog.absolutePathString()}")
-                    if (result.exitCode != 0) {
-                        userReadableError("xcodebuild invocation failed, check the log above.")
-                    }
-                }
+        val exitCode = runXcodebuild(
+            module = module,
+            command = xcodebuildArgs,
+            workingDir = workingDir,
+            prebuildResult = prebuildResult,
+            userCacheRoot = userCacheRoot,
+            terminal = terminal,
+            processRunner = processRunner,
+        )
+        if (exitCode != 0) {
+            userReadableError("xcodebuild invocation failed with exit code $exitCode, check the log above.")
         }
 
         return Result(
-            bundleId = xcodeSettings.bundleId,
-            appPath = symRootPath / "${buildType.name}-${platform.sdk}" / "${xcodeSettings.productName}.app",
+            appPath = dirs.symRootPath / "${buildType.name}-${platform.xcodebuildPlatform.sdk}" / "${settings.productName}.app",
         )
-    }
-
-    private suspend fun prepareLogParsingUtility(): Path {
-        val archString = when(Arch.current) {
-            Arch.X64 -> "x86_64"
-            Arch.Arm64 -> "arm64"
-        }
-        val version = XCBEAUTIFY_VERSION
-        val archive = Downloader.downloadFileToCacheLocation(
-            url = "https://github.com/cpisciotta/xcbeautify/releases/download/$version/xcbeautify-$version-$archString-apple-macosx.zip",
-            userCacheRoot = userCacheRoot,
-        )
-        val executable = extractFileToCacheLocation(archiveFile = archive, amperUserCacheRoot = userCacheRoot)
-            .resolve("xcbeautify")
-        if (!executable.isExecutable()) {
-            val permissions = executable.getPosixFilePermissions()
-            @Suppress("RETURN_VALUE_NOT_USED") // KT-86696
-            executable.setPosixFilePermissions(permissions + PosixFilePermission.OWNER_EXECUTE)
-        }
-        return executable
-    }
-
-    private class FileLoggingProcessOutputListener(
-        logFile: Path,
-    ) : ProcessOutputListener {
-        private val stream = logFile.bufferedWriter()
-        override fun onStdoutLine(line: String, pid: Long) = stream.write("out: $line\n")
-        override fun onStderrLine(line: String, pid: Long) = stream.write("err: $line\n")
-        override fun onProcessTerminated(exitCode: Int, pid: Long) = stream.close()
     }
 
     class Result(
-        val bundleId: String,
         val appPath: Path,
     ) : TaskResult
+
+    class Name(compilation: Compilation) : CompilationTaskName<Result>(
+        compilation = compilation,
+        internalName = "buildIosApp",
+        operationMoniker = "building iOS app",
+    )
 
     private val logger = LoggerFactory.getLogger(javaClass)
 }
 
-const val XCBEAUTIFY_VERSION = "2.28.0"
+const val XCBEAUTIFY_VERSION = "3.2.1"

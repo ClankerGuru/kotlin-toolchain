@@ -1,0 +1,21 @@
+product: jvm/lib
+
+description: The project generation logic behind `./kotlin new` and `./kotlin init`, independent of the CLI itself.
+
+apply:
+  - //sources/common.module-template.yaml
+
+dependencies:
+  - //sources/amper-project-templates
+  - //sources/libraries/agent-detection
+  - //sources/libraries/system-info
+  - $libs.kotlinx.coroutines.core
+  - $libs.org.eclipse.jgit
+  - $kotlin.serialization.json
+
+test-dependencies:
+  - $libs.junit.jupiter.params
+
+settings:
+  kotlin:
+    serialization: enabled

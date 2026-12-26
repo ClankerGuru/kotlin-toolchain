@@ -24,7 +24,9 @@ import org.jetbrains.amper.dependency.resolution.diagnostics.Message
 import org.jetbrains.amper.dependency.resolution.diagnostics.Severity
 import org.jetbrains.amper.dependency.resolution.diagnostics.SimpleDiagnosticDescriptor
 import org.jetbrains.amper.dependency.resolution.diagnostics.detailedMessage
+import org.jetbrains.amper.dependency.resolution.distinctBfsSequence
 import org.jetbrains.amper.dependency.resolution.getDefaultFileCacheBuilder
+import org.jetbrains.amper.dependency.resolution.prettyPrint
 import org.jetbrains.amper.dependency.resolution.unwrap
 import org.jetbrains.amper.dependency.resolution.withFilteredChildren
 import org.jetbrains.amper.frontend.Model
@@ -185,15 +187,13 @@ abstract class BaseModuleDrTest {
         testInfo: TestInfo,
         root: DependencyNode,
         withSources: Boolean = false,
-        checkExistence: Boolean = false,
-        checkAutoAddedDocumentation: Boolean = true,
         scope: ResolutionScope? = null,
     ) {
         val goldenFile = goldenFileOsArchAware(
             "${testInfo.testMethod.get().name.replace(" ", "_")}.files.txt")
         val expected = getGoldenFileText(goldenFile, fileDescription = "Golden file for files")
         withActualDumpAndDelayedAssertion(goldenFile) {
-            assertFiles(expected.trim().lines(), root, withSources, checkExistence, checkAutoAddedDocumentation, scope)
+            assertFiles(expected.trim().lines(), root, withSources, scope)
         }
     }
 
@@ -202,8 +202,6 @@ abstract class BaseModuleDrTest {
         expectedFiles: List<String>,
         root: DependencyNode,
         withSources: Boolean = false,
-        checkExistence: Boolean = false,// could be set to true only in case dependency files were downloaded by caller already
-        checkAutoAddedDocumentation: Boolean = true, // auto-added documentation files are skipped from check if this flag is false.
         scope: ResolutionScope? = null,
     ) {
         root.distinctBfsSequence()
@@ -211,9 +209,12 @@ abstract class BaseModuleDrTest {
             .groupBy { (it.unwrap() as MavenDependencyNode).dependency.resolutionConfig.scope } // todo (AB) : Group by module and test/main as well
             .filterKeys { scope == null || it == scope }
             .mapValues {
-                it.value.flatMap { (it.unwrap() as MavenDependencyNode).dependency.files(withSources) }
-                    .filterNot { !checkAutoAddedDocumentation && it.isAutoAddedDocumentation }
-                    .mapNotNull { it.path }
+                it.value
+                    .flatMap {
+                        val mavenDependency = (it.unwrap() as MavenDependencyNode)
+                        mavenDependency.dependency.files(withSources) + mavenDependency.dependency.kmpResourcesFiles
+                    }
+                    .mapNotNull { it.resolvedPath?.takeIf { it.exists() } }
                     .sortedBy { it.name }
                     .toSet()
             }.also { filesPerScope ->
@@ -224,14 +225,6 @@ abstract class BaseModuleDrTest {
                     }
                 }
                 assertEqualsWithDiff(expectedFiles, actualList)
-
-                if (checkExistence) {
-                    filesPerScope.flatMap { it.value }.forEach {
-                        check(it.exists()) {
-                            "File $it was returned from dependency resolution, but is missing on disk"
-                        }
-                    }
-                }
             }
     }
 

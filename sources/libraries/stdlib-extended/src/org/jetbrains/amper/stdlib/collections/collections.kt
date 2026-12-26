@@ -5,6 +5,12 @@
 package org.jetbrains.amper.stdlib.collections
 
 /**
+ * Applies the given [transform] function to each element of the original collection
+ * and returns the results as a [Set].
+ */
+inline fun <T, U> Collection<T>.mapToSet(transform: (T) -> U): Set<U> = mapTo(mutableSetOf()) { transform(it) }
+
+/**
  * Returns a string containing all the elements separated using the given separators.
  *
  * * For empty lists or lists of size 1, separators are irrelevant and ignored.
@@ -121,3 +127,15 @@ inline fun <T> Collection<T>.forEachEndAware(block: (isLast: Boolean, item: T) -
     forEachIndexed { index, item ->
         block(index == size - 1, item)
     }
+
+/**
+ * Applies the filter defined by the given [predicate] if [condition] is true, otherwise returns this collection as-is.
+ */
+inline fun <T> Collection<T>.filterIf(condition: Boolean, predicate: (T) -> Boolean): Collection<T> =
+    if (condition) filter(predicate) else this
+
+inline fun <reified T, reified R: T> Collection<T>.partitionIsInstance(): Pair<List<R>, List<T>> {
+    val [instanced, rest] = partition { it is R }
+    @Suppress("UNCHECKED_CAST") // Checked above
+    return instanced as List<R> to rest
+}

@@ -17,7 +17,7 @@ These applications can be run in browsers or Node.js.
     types, and needs some manual work (see the [Running your application](#running-your-application)).
 
     We're eager to hear more about your use cases and how we can improve this experience!
-    Please let us know in a [:jetbrains-youtrack: YouTrack](https://youtrack.jetbrains.com/issues/AMPER) issue, or in
+    Please let us know in a [:jetbrains-youtrack: YouTrack](https://youtrack.jetbrains.com/issues/KTC) issue, or in
     our [:material-slack: Slack channel](https://kotlinlang.slack.com/archives/C062WG3A7T8).
 
 !!! tip "Using IntelliJ IDEA?"
@@ -47,16 +47,6 @@ The entry point of a Kotlin/JS application is a top-level `main` function in the
 Multiple `main` functions are not supported. If you have multiple main functions, the one chosen by the compiler as 
 an entry point is unspecified.
 
-## Packaging
-
-You can use the `build` command to compile your code to a JavaScript module file (`.mjs`) for your application.
-It cannot be run directly by the Kotlin CLI, but you can run it using Node.js or in a browser via an HTML page.
-
-The `.mjs` file is produced in the `build/tasks/_<module-name>_linkJs` folder at the moment, but this is subject to 
-change.
-
-There is no extra packaging facilities at the moment, and the `package` command is not supported for this product type.
-
 ## Running your application
 
 !!! warning "Kotlin/JS applications cannot be run directly by the Kotlin CLI at the moment."
@@ -64,6 +54,17 @@ There is no extra packaging facilities at the moment, and the `package` command 
 To run your application, you need to:
 
 1. Install a JavaScript runtime (e.g., Node.js or a browser)
-2. Build your module with `./kotlin build`
-3. Run the `.mjs` file produced by your module using your JavaScript runtime. 
-   See the [Packaging](#packaging) section above to know where this file is located.
+2. Build your module with `kotlin build`
+3. Run the `.mjs` file produced by your module using your JavaScript runtime.
+   See the [Packaging](#packaging) section below to know where this file is located.
+
+## Packaging
+
+You can use the `build` command to compile your code to a JavaScript module file (`.mjs`) for your application.
+It cannot be run directly by the Kotlin CLI, but you can run it using Node.js or in a browser via an HTML page.
+
+The `<module-name>.mjs` file is produced in the 
+`build/artifacts/CompiledWebArtifact/<module-name>js<debug|release>/kotlin-output` folder at the moment, but this is 
+subject to change. The `debug` variant is built by default, use `kotlin build -v release` to build the `release` one.
+
+There is no extra packaging facilities at the moment, and the `package` command is not supported for this product type.

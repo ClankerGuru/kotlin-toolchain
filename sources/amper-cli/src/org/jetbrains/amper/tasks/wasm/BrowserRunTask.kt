@@ -5,19 +5,17 @@
 package org.jetbrains.amper.tasks.wasm
 
 import io.ktor.server.application.*
-import io.ktor.server.engine.*
-import io.ktor.server.http.content.*
-import io.ktor.server.netty.*
-import io.ktor.server.routing.*
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
 import org.jetbrains.amper.engine.RunTask
+ import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
-import org.jetbrains.amper.engine.requireSingleDependency
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.tasks.EmptyTaskResult
-import org.jetbrains.amper.tasks.TaskResult
 import org.jetbrains.amper.tasks.WebRunSettings
 import org.jetbrains.amper.util.BuildType
 import org.jetbrains.amper.util.openBrowser
@@ -25,42 +23,49 @@ import org.slf4j.LoggerFactory
 
 private const val defaultWebBrowserRunPort = 8080
 
-class BrowserRunTask(
-    override val taskName: TaskName,
+internal class BrowserRunTask(
+    override val taskName: Name,
     override val platform: Platform,
     override val buildType: BuildType,
     override val module: AmperModule,
     private val runSettings: WebRunSettings,
-) : RunTask {
+    private val builtAppDependency: TaskDependency<WasmJsBuildTaskBase.Result>,
+) : RunTask<EmptyTaskResult> {
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(
-        dependenciesResult: List<TaskResult>,
-    ): TaskResult {
+    override suspend fun run(): EmptyTaskResult {
         val port = runSettings.port ?: defaultWebBrowserRunPort
         val openBrowser = runSettings.openBrowser
-        val builtApp = dependenciesResult.requireSingleDependency<WasmJsBuildTask.Result>().appPath
-        val defaultHost = "127.0.0.1"
+        val builtApp = builtAppDependency.result.appPath
+            ?: return EmptyTaskResult
 
-        embeddedServer(
-            Netty,
-            host = defaultHost,
-            port = port
-        ) {
-            if (openBrowser) {
-                monitor.subscribe(ApplicationStarted) {
-                    launch {
-                        val port = it.engine.resolvedConnectors().single().port
-                        openBrowser("http://$defaultHost:$port", logger::debug)
+        return coroutineScope {
+            val server = setupServer(
+                port = port,
+                appDirectory = builtApp,
+            ).also { server ->
+                if (openBrowser) {
+                    server.monitor.subscribe(ApplicationStarted) {
+                        launch {
+                            openBrowser(it.engine.getUrl(), logger::debug)
+                        }
                     }
                 }
             }
-            routing {
-                staticFiles("/", builtApp.toFile())
-            }
-        }.start(wait = true)
 
-        return EmptyTaskResult
+            try {
+                server.startSuspend(wait = true)
+                EmptyTaskResult
+            } finally {
+                server.stop()
+            }
+        }
     }
 
     private val logger = LoggerFactory.getLogger(javaClass)
+
+    class Name(compilation: Compilation) : CompilationTaskName<EmptyTaskResult>(
+        compilation = compilation,
+        internalName = "runWasmJsApp",
+        operationMoniker = "running Wasm JS app",
+    )
 }

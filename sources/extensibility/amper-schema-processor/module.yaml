@@ -8,12 +8,14 @@ apply:
 
 settings:
   kotlin:
-    serialization: json
+    serialization: enabled
 
 dependencies:
   - //sources/amper-telemetry
   - //sources/extensibility/amper-schema-processing
-  - $libs.kotlin.analysis.api.standalone.for.ide
+  - $kotlin.serialization.json
+  - $libs.kotlin.analysis.api
+  - $libs.kotlinx.coroutines.core
 
 test-dependencies:
   - //sources/test-base

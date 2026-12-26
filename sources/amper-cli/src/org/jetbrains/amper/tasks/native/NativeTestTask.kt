@@ -4,48 +4,60 @@
 
 package org.jetbrains.amper.tasks.native
 
-import com.github.ajalt.mordant.terminal.Terminal
 import org.jetbrains.amper.ProcessRunner
 import org.jetbrains.amper.cli.logging.infoNoConsole
 import org.jetbrains.amper.cli.telemetry.setAmperModule
 import org.jetbrains.amper.cli.userReadableError
+import org.jetbrains.amper.engine.Compilation
+import org.jetbrains.amper.engine.CompilationTaskName
+import org.jetbrains.amper.engine.TaskDependency
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.engine.TaskName
 import org.jetbrains.amper.engine.TestTask
+import org.jetbrains.amper.engine.result
 import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Platform
 import org.jetbrains.amper.processes.output.ProcessOutputMode
 import org.jetbrains.amper.tasks.EmptyTaskResult
 import org.jetbrains.amper.tasks.NativeTestRunSettings
-import org.jetbrains.amper.tasks.TaskResult
-import org.jetbrains.amper.tasks.TestResultsFormat
+import org.jetbrains.amper.tasks.artifacts.ArtifactTaskBase
+import org.jetbrains.amper.tasks.native.swiftpm.parsedLdCallArtifact
+import org.jetbrains.amper.teamcity.events.TeamCityMessageProcessor
 import org.jetbrains.amper.telemetry.setListAttribute
 import org.jetbrains.amper.telemetry.spanBuilder
 import org.jetbrains.amper.telemetry.use
-import org.jetbrains.amper.test.PrettyRenderer
-import org.jetbrains.amper.test.TeamCityRenderer
+import org.jetbrains.amper.test.tagFiltersWouldMatchUntaggedTests
 import org.jetbrains.amper.util.BuildType
 import org.slf4j.LoggerFactory
 import kotlin.io.path.pathString
 
-class NativeTestTask(
-    override val taskName: TaskName,
+internal class NativeTestTask(
     override val module: AmperModule,
     private val runSettings: NativeTestRunSettings,
     override val platform: Platform,
     override val buildType: BuildType,
-    private val terminal: Terminal,
     private val processRunner: ProcessRunner,
-) : TestTask {
+    private val linkedBinary: TaskDependency<NativeLinkTask.Result>,
+) : ArtifactTaskBase<EmptyTaskResult>(), TestTask<EmptyTaskResult> {
+    override val taskName: Name = Name(Compilation(module, platform, isTest = false, buildType))
+
+
+    // For macOS
+    private val swiftPMImportParsedLdCall by parsedLdCallArtifact(
+        module = module,
+        platform = platform,
+    )
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
     context(executionContext: TaskGraphExecutionContext)
-    override suspend fun run(dependenciesResult: List<TaskResult>): TaskResult {
-        val compileTaskResult = dependenciesResult.filterIsInstance<NativeLinkTask.Result>().singleOrNull()
-            ?: error("Could not find a single compile task in dependencies of $taskName")
+    override suspend fun run(): EmptyTaskResult {
+        if (!runSettings.testFilters.tagFiltersWouldMatchUntaggedTests()) {
+            logger.debug("Skipping tests of module '${module.userReadableName}' for platform '${platform.pretty}' " +
+                    "because Kotlin/Native tests are all untagged, and the given tag filters exclude untagged tests")
+            return EmptyTaskResult
+        }
 
-        val executable = compileTaskResult.linkedBinary
+        val executable = linkedBinary.result.linkedBinary
         if (executable == null) {
             logger.debug("No test binary was found for ${platform.pretty}, skipping test run")
             return EmptyTaskResult
@@ -65,22 +77,30 @@ class NativeTestTask(
 
                 val workingDir = module.source.moduleDir
 
+                val swiftPMSearchPaths = swiftPMImportParsedLdCall?.parsedLdCall?.dyldEnvSearchPaths(
+                    isSimctlCall = false
+                ) ?: emptyMap()
+
                 val result = processRunner.runProcess(
                     workingDir = workingDir,
                     command = command,
                     span = span,
+                    configureEnvironment = { putAll(swiftPMSearchPaths) },
                     outputMode = ProcessOutputMode.listen(StructuredNativeTestProcessOutputListener(
-                        renderer = when (runSettings.testResultsFormat) {
-                            TestResultsFormat.Pretty -> PrettyRenderer(terminal)
-                            TestResultsFormat.TeamCity -> TeamCityRenderer(terminal)
-                        },
+                        teamCityMessageProcessor = TeamCityMessageProcessor(executionContext.eventSink),
                     )),
                 )
-                if (result.exitCode != 0) {
+                if (result.exitCode.value != 0) {
                     userReadableError("Kotlin/Native $platform tests failed for module '${module.userReadableName}' with exit code ${result.exitCode} (see errors above)")
                 }
 
                 EmptyTaskResult
             }
     }
+
+    class Name(compilation: Compilation) : CompilationTaskName<EmptyTaskResult>(
+        compilation = compilation,
+        internalName = "test",
+        operationMoniker = "running unit tests",
+    )
 }

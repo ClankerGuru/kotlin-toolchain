@@ -6,32 +6,41 @@ package org.jetbrains.amper.tasks.jvm
 
 import org.jetbrains.amper.BuildPrimitives
 import org.jetbrains.amper.cli.context.AmperBuildOutputRoot
+import org.jetbrains.amper.engine.ExecutionPool
 import org.jetbrains.amper.engine.TaskGraphExecutionContext
-import org.jetbrains.amper.frontend.Fragment
+import org.jetbrains.amper.frontend.LeafFragment
 import org.jetbrains.amper.incrementalcache.IncrementalCache
 import org.jetbrains.amper.tasks.artifacts.JvmResourcesDirArtifact
 import org.jetbrains.amper.tasks.artifacts.PureArtifactTaskBase
 import org.jetbrains.amper.tasks.artifacts.Selectors
 import org.jetbrains.amper.tasks.artifacts.api.Quantifier
-import org.jetbrains.amper.tasks.compose.PreparedComposeResourcesDirArtifact
+import org.jetbrains.amper.tasks.compose.MergedPreparedComposeResourcesDirArtifact
 import kotlin.io.path.createDirectories
-import kotlin.io.path.deleteRecursively
 import kotlin.io.path.isDirectory
 
 /**
- * Provides prepared Compose Resources as java resources to be placed into the classpath.
+ * Provides the merged Compose Resources of a single JVM compilation as java resources, to be placed into the
+ * classpath. This is where the Compose resources runtime reads them from on the JVM.
+ *
+ * Contrary to the other platforms, this also runs for test compilations: a test fragment may declare its own
+ * resources, and the JVM test classpath is where they belong.
  *
  * **Output**: [JvmResourcesDirArtifact]
  */
-class JvmComposeResourcesTask(
-    private val fragment: Fragment,
+internal class JvmComposeResourcesTask(
+    private val fragment: LeafFragment,
     private val buildOutputRoot: AmperBuildOutputRoot,
     incrementalCache: IncrementalCache,
 ) : PureArtifactTaskBase(buildOutputRoot, incrementalCache, "copying JVM compose resources") {
-    private val preparedResources by Selectors.fromFragment(
-        type = PreparedComposeResourcesDirArtifact::class,
-        fragment = fragment,
-        quantifier = Quantifier.Single,
+    override val executionPool: ExecutionPool
+        get() = ExecutionPool.IoIntensive
+
+    private val mergedResources by Selectors.fromModuleOnly(
+        type = MergedPreparedComposeResourcesDirArtifact::class,
+        module = fragment.module,
+        isTest = fragment.isTest,
+        platform = fragment.platform,
+        quantifier = Quantifier.SingleOrNone,
     )
 
     private val outputJvmResources by JvmResourcesDirArtifact(
@@ -39,19 +48,14 @@ class JvmComposeResourcesTask(
         fragment = fragment,
     )
 
-    override suspend fun run(executionContext: TaskGraphExecutionContext) {
-        val outputRoot = outputJvmResources.path
+    override suspend fun runIncrementally(executionContext: TaskGraphExecutionContext) {
+        // A compilation whose fragments declare no Compose resources has nothing merged, and so nothing to place on
+        // the classpath. The output directory is cleaned before this runs, so there is nothing to remove either.
+        val mergedDir = mergedResources?.path?.takeIf { it.isDirectory() } ?: return
 
-        val dir = preparedResources.path
-        if (!dir.isDirectory()) {
-            outputRoot.resolve(preparedResources.packagingDir).deleteRecursively()
-            return
-        }
-
-        // TODO: Maybe don't copy the files somehow?
         BuildPrimitives.copy(
-            from = dir,
-            to = outputRoot.createDirectories(),
+            from = mergedDir,
+            to = outputJvmResources.path.createDirectories(),
         )
     }
 }

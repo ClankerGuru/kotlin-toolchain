@@ -16,16 +16,24 @@ import org.jetbrains.amper.frontend.ancestralPath
 import org.jetbrains.amper.frontend.aomBuilder.DefaultFragment
 import org.jetbrains.amper.frontend.aomBuilder.DefaultModule
 import org.jetbrains.amper.frontend.api.DefaultTrace
+import org.jetbrains.amper.frontend.api.SchemaValueDelegate
 import org.jetbrains.amper.frontend.api.Trace
 import org.jetbrains.amper.frontend.api.TraceableString
+import org.jetbrains.amper.frontend.api.TraceableValue
 import org.jetbrains.amper.frontend.api.TransformedValueTrace
 import org.jetbrains.amper.frontend.api.asTraceableValue
 import org.jetbrains.amper.frontend.api.isExplicitlySet
 import org.jetbrains.amper.frontend.schema.JUnitVersion
+import org.jetbrains.amper.frontend.schema.KotlinVersion
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
 import org.jetbrains.amper.frontend.schema.kotlin.plugins.legacySerializationFormatNone
 import org.jetbrains.amper.frontend.types.generated.*
+import org.jetbrains.amper.stdlib.url.CustomizableUrl
+
+val KOTLIN_TOOLCHAIN_REPOSITORY_URL = CustomizableUrl(
+    "https://packages.jetbrains.team/maven/p/amper/amper",
+    "KOTLIN_TOOLCHAIN_REPOSITORY_URL").url
 
 private fun kotlinDependencyOf(artifactId: String, version: TraceableString, dependencyTrace: Trace) = MavenDependency(
     coordinates = coords("org.jetbrains.kotlin", artifactId, version),
@@ -70,6 +78,11 @@ private fun kotlinxRpcBomDependency(kotlinxRpcVersion: TraceableString, dependen
 
 private fun kotlinxRpcCoreDependency(kotlinxRpcVersion: TraceableString, dependencyTrace: Trace) = MavenDependency(
     coordinates = coords("org.jetbrains.kotlinx", "kotlinx-rpc-core", kotlinxRpcVersion),
+    trace = dependencyTrace,
+)
+
+private fun ktorServerRoutingOpenApiDependency(ktorVersion: TraceableString, dependencyTrace: Trace) = MavenDependency(
+    coordinates = coords("io.ktor", "ktor-server-routing-openapi", ktorVersion),
     trace = dependencyTrace,
 )
 
@@ -147,7 +160,7 @@ private fun Fragment.allExternalMavenDependencies() = ancestralPath()
     .filterIsInstance<MavenDependencyBase>()
 
 private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> = buildList {
-    val kotlinVersion = settings.kotlin.versionDelegate.asTraceableValue()
+    val kotlinVersion = settings.kotlin.versionDelegate.asTraceableString()
     add(kotlinDependencyOf("kotlin-stdlib", kotlinVersion, DefaultTrace))
 
     // hack for avoiding classpath clashes in android dependencies, until DR support dependency constraints from
@@ -207,7 +220,7 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
             dependencyTrace = jsPlainObjectsDependencyTrace,
         ))
     }
-    if (settings.kotlin.powerAssert.enabled) {
+    if (settings.kotlin.powerAssert.enabled && settings.kotlin.version.requiresPowerAssertRuntime()) {
         val powerAssertDependencyTrace = TransformedValueTrace(
             description = "because PowerAssert is enabled",
             sourceValue = settings.kotlin.powerAssert.enabledDelegate,
@@ -279,6 +292,15 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
         add(ktorBomDependency(ktorVersion, dependencyTrace = ktorApplyBomTrace))
     }
 
+    if (settings.ktor.openApi.enabled) {
+        val ktorVersion = settings.ktor.versionDelegate.asTraceableValue()
+        val ktorOpenApiTrace = TransformedValueTrace(
+            description = "because Ktor OpenAPI generation is enabled",
+            sourceValue = settings.ktor.openApi.enabledDelegate,
+        )
+        add(ktorServerRoutingOpenApiDependency(ktorVersion, dependencyTrace = ktorOpenApiTrace))
+    }
+
     if (settings.springBoot.enabled && settings.springBoot.applyBom) {
         val springBootVersion = settings.springBoot.versionDelegate.asTraceableValue()
         val springBootApplyBomTrace = TransformedValueTrace(
@@ -309,7 +331,7 @@ private fun Fragment.calculateImplicitDependencies(): List<MavenDependencyBase> 
 }
 
 private fun Fragment.inferredTestDependencies(): List<MavenDependency> = buildList {
-    val kotlinVersion = settings.kotlin.versionDelegate.asTraceableValue()
+    val kotlinVersion = settings.kotlin.versionDelegate.asTraceableString()
     if (platforms.size == 1 && platforms.single().supportsJvmTestFrameworks()) {
         val junitTrace = TransformedValueTrace(
             description = "because the test engine is ${settings.junit.schemaValue}",
@@ -328,6 +350,8 @@ private fun Fragment.inferredTestDependencies(): List<MavenDependency> = buildLi
     }
 }
 
+private fun SchemaValueDelegate<KotlinVersion>.asTraceableString() = TraceableValue(value.notation, trace)
+
 private fun Platform.supportsJvmTestFrameworks() = this == Platform.JVM || this == Platform.ANDROID
 
 private val MavenCoordinates.groupAndArtifact: String
@@ -338,19 +362,6 @@ private fun implicitMavenRepositories(
     fragments: List<Fragment>,
 ): List<ResolutionRepository> {
     return buildList {
-        val isHotReloadRuntimeApiPresent = fragments
-            .flatMap { it.externalDependencies }
-            .filterIsInstance<MavenDependency>()
-            .any { it.coordinates.groupAndArtifact == "org.jetbrains.compose.hot-reload:hot-reload-runtime-api" }
-        if (isHotReloadRuntimeApiPresent) {
-            add(
-                ResolutionRepository(
-                    id = "amper-hot-reload-dev",
-                    url = "https://packages.jetbrains.team/maven/p/amper/compose-hot-reload",
-                )
-            )
-        }
-
         if (productType == ProductType.JVM_AMPER_PLUGIN) {
             if (AmperBuild.isSNAPSHOT) {
                 add(
@@ -363,7 +374,7 @@ private fun implicitMavenRepositories(
                 add(
                     ResolutionRepository(
                         id = "amper-maven",
-                        url = "https://packages.jetbrains.team/maven/p/amper/amper",
+                        url = KOTLIN_TOOLCHAIN_REPOSITORY_URL,
                     )
                 )
             }

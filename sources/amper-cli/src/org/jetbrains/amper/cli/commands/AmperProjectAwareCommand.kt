@@ -4,11 +4,15 @@
 
 package org.jetbrains.amper.cli.commands
 
+import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.groups.provideDelegate
+import io.ktor.utils.io.CancellationException
 import org.jetbrains.amper.cli.context.GlobalCliContext
 import org.jetbrains.amper.cli.context.ProjectCliContext
 import org.jetbrains.amper.cli.options.ProjectLayoutOptions
 import org.jetbrains.amper.cli.userReadableError
+import org.jetbrains.amper.incrementalcache.CorruptedCacheNotAbsolutePathException
+import java.nio.file.Path
 
 /**
  * An [AmperSubcommand] that can only be run in an Amper project.
@@ -24,7 +28,16 @@ internal abstract class AmperProjectAwareCommand(name: String) : AmperSubcommand
         when (val cliContext = findCliContext(layoutOptions)) {
             is ProjectCliContext -> {
                 setProjectSpecificState(cliContext)
-                run(cliContext)
+                try {
+                    run(cliContext)
+                } catch (e: CancellationException) { // not an internal error, just normal stuff
+                    throw e
+                } catch (e: CliktError) { // handled by Clikt in a special way, let it bubble up
+                    throw e
+                } catch (e: Exception) {
+                    e.findCorruptedCacheCause()?.let { reportCorruptedCache(it, cause = e) }
+                    throw LogsDirAwareInternalError(logsDir = cliContext.currentLogsRoot.path, cause = e)
+                }
             }
             is GlobalCliContext -> userReadableError(
                 "No Kotlin project found in the current directory or above. " +
@@ -37,3 +50,20 @@ internal abstract class AmperProjectAwareCommand(name: String) : AmperSubcommand
 
     abstract suspend fun run(cliContext: ProjectCliContext)
 }
+
+private fun Throwable.findCorruptedCacheCause(): CorruptedCacheNotAbsolutePathException? =
+    generateSequence(this) { it.cause }.filterIsInstance<CorruptedCacheNotAbsolutePathException>().firstOrNull()
+
+private fun reportCorruptedCache(corruption: CorruptedCacheNotAbsolutePathException, cause: Throwable): Nothing =
+    userReadableError(cause = cause) {
+        append("The build cache seems to have been moved or copied from another OS. ")
+        append("This is unsupported at the moment, please make sure to only reuse the build cache from the same ")
+        append("location, file system, and operating system.\n")
+        append("Details: ${corruption.message}")
+    }
+
+/**
+ * An exception that wraps any exception thrown during the execution of the command (internal error) to add information
+ * about the logs directory, so we can ask users to upload it.
+ */
+class LogsDirAwareInternalError(val logsDir: Path, override val cause: Throwable) : Exception(cause)

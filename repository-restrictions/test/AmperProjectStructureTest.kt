@@ -9,13 +9,9 @@ import org.jetbrains.amper.frontend.AmperModule
 import org.jetbrains.amper.frontend.Fragment
 import org.jetbrains.amper.frontend.LocalModuleDependency
 import org.jetbrains.amper.frontend.MavenDependency
-import org.jetbrains.amper.frontend.Model
 import org.jetbrains.amper.frontend.Notation
-import org.jetbrains.amper.frontend.aomBuilder.readProjectModel
-import org.jetbrains.amper.frontend.project.AmperProjectContext
 import org.jetbrains.amper.frontend.schema.ProductType
 import org.jetbrains.amper.frontend.schema.Repository.Companion.SpecialMavenLocalUrl
-import org.jetbrains.amper.problems.reporting.NoopProblemReporter
 import org.jetbrains.amper.test.Dirs
 import org.jetbrains.amper.test.runTestWithMdc
 import org.jetbrains.amper.wrapper.AmperWrapperData
@@ -125,6 +121,16 @@ class AmperProjectStructureTest {
 
     @Test
     fun `modules with UsedInIdePlugin annotation should be exported by amper-libraries-for-idea`() = runTestWithMdc {
+        // Some libraries should not be exported by `amper-libraries-for-idea` because they are required in more
+        // granular manner in some content modules.
+        val knownExceptions = setOf(
+            // Android SDK provisioning in the IDE excludes Android tooling libraries to use them from the Android plugin.
+            // This, however, brings the Android plugin as a dependency to the library module
+            // containing `amper-libraries-for-idea`.
+            // To avoid such a dependency, we exclude it from the export.
+            "amper-android-sdk-provisioning",
+        )
+
         val modules = readAmperProjectModel().modules
         val ideaLibrariesModule = modules.find { it.userReadableName == "amper-libraries-for-idea" }
             ?: error("Module 'amper-libraries-for-idea' not found, please update this test if it was renamed")
@@ -132,7 +138,9 @@ class AmperProjectStructureTest {
         val ideaDependenciesByModule = ideaLibrariesModule.localModuleDependencies(includeTestDeps = false)
             .associate { it.module.userReadableName to it.exported }
 
-        val modulesWithUsedInIdeaAnnotation = modules.filter { it.hasUsedInIdeaAnnotationInKotlinSources() }
+        val modulesWithUsedInIdeaAnnotation = modules
+            .filter { it.userReadableName !in knownExceptions }
+            .filter { it.hasUsedInIdeaAnnotationInKotlinSources() }
         val missingDependencies = modulesWithUsedInIdeaAnnotation.filter { module ->
             ideaDependenciesByModule[module.userReadableName] != true
         }
@@ -228,13 +236,23 @@ class AmperProjectStructureTest {
             .asSequence()
 
     /**
-     * We are still in the Amper repo, and the libraries are not yet (or maybe ever) separated from Amper, so they still
-     * legitimately use the org.jetbrains.amper package root. Apart from that, there should be no Amper reference.
+     * We are still in the Kotlin Toolchain repo, and the libraries are not yet (or maybe ever) separated from it,
+     * so they still legitimately use the `org.jetbrains.amper` package root (or later `org.jetbrains.ktc` maybe).
+     * Apart from that, there should be no Amper/Kotlin Toolchain reference.
      */
-    private val amperExceptInPackageRegex = Regex("""(?<!org\.jetbrains\.)[aA]mper|[kK]otlin [tT]oolchain|KTC""")
+    private val amperExceptInPackageRegex = Regex("""\b(?:(?<!org\.jetbrains\.)[aA]mper|[kK]otlin [tT]oolchain|KTC(?!-\d+))\b""")
+
+    /**
+     * The URL of the Maven repository holding the published test publications that the tests of the
+     * `kotlin-archive` library download: the only reference to this repository allowed in a
+     * KTC-agnostic library, apart from the `org.jetbrains.amper` package root.
+     */
+    private val publishedTestPublicationsRepository = "/packages.jetbrains.team/maven/p/amper/amper"
+
     private fun Path.linesWithKtcWords(): List<String> = readLines()
         .withIndex()
         .filter { it.value.contains(amperExceptInPackageRegex) }
+        .filterNot { publishedTestPublicationsRepository in it.value }
         .map { (index, value) -> "${absolutePathString()}:$index: $value" }
 
     @Test
@@ -301,12 +319,6 @@ class AmperProjectStructureTest {
                 .flatMap { it.mavenResolveRepositories }
                 .none { it.url == SpecialMavenLocalUrl }
         }
-    }
-
-    private fun readAmperProjectModel(): Model = with(NoopProblemReporter) {
-        val projectContext = AmperProjectContext.create(rootDir = Dirs.amperCheckoutRoot, buildDir = null)
-            ?: error("Invalid project root: ${Dirs.amperCheckoutRoot}")
-        projectContext.readProjectModel(pluginData = emptyList(), mavenPluginXmls = emptyList())
     }
 
     private fun AmperModule.nonLibraryDependencies(includeTestDeps: Boolean): List<String> =

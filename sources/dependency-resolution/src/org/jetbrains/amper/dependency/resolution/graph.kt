@@ -20,9 +20,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.encoding.encodeStructure
 import org.jetbrains.amper.dependency.resolution.diagnostics.Message
-import java.nio.file.Path
 import java.util.*
-import kotlin.io.path.exists
 import kotlin.reflect.KClass
 
 /**
@@ -46,186 +44,6 @@ interface DependencyNode {
      * String representation of the node used in the dependency graph output produced by the command 'show dependencies'
      */
     val graphEntryName: String
-
-    /**
-     * Returns a sequence of distinct nodes using BFS starting at (and including) this node.
-     *
-     * The given [childrenPredicate] can be used to skip parts of the graph.
-     * If [childrenPredicate] is false for a node, the node is skipped and will not appear in the sequence.
-     * The subgraph of the skipped node is also not traversed, so these descendant nodes won't be in the sequence unless
-     * they are reached via some other node.
-     * Using [childrenPredicate] is, therefore, different from filtering the resulting sequence after the fact.
-     *
-     * The nodes are distinct in terms of referential identity, which is enough to eliminate duplicate "requested"
-     * dependency triplets. This does NOT eliminate nodes that requested the same dependency in different versions,
-     * even though conflict resolution should make them point to the same dependency version internally eventually.
-     *
-     * The returned sequence is guaranteed to be finite, as it prunes the graph when encountering duplicates (and thus cycles).
-     */
-    fun distinctBfsSequence(
-        childrenPredicate: (child: DependencyNode, parent: DependencyNode) -> Boolean = { _,_ -> true }
-    ): Sequence<DependencyNode> =
-        bfsSequence(includeDuplicates = false, childrenPredicate)
-
-    /**
-     * Returns a sequence of nodes using BFS starting at (and including) this node.
-     * If the same node appears several times in the graph, its subgraph is traversed once only.
-     *
-     * The given [childrenPredicate] can be used to skip parts of the graph.
-     * If [childrenPredicate] is false for a node, the node is skipped and will not appear in the sequence.
-     * The subgraph of the skipped node is also not traversed, so these descendant nodes won't be in the sequence unless
-     * they are reached via some other node.
-     * Using [childrenPredicate] is, therefore, different from filtering the resulting sequence after the fact.
-     *
-     * Flag [includeDuplicates] specifies whether to include nodes that appear several times in the graph in the resulting sequence
-     * or limit itself including the first occurence only (which is by default).
-     *
-     * The nodes are distinct in terms of referential identity, which is enough to eliminate duplicate "requested"
-     * dependency triplets. This does NOT eliminate nodes that requested the same dependency in different versions,
-     * even though conflict resolution should make them point to the same dependency version internally eventually.
-     *
-     * The returned sequence is guaranteed to be finite, as it prunes the graph when encountering duplicates (and thus cycles).
-     */
-    fun bfsSequence(
-        includeDuplicates: Boolean = false,
-        childrenPredicate: (child: DependencyNode, parent: DependencyNode) -> Boolean = { _,_ -> true }
-    ): Sequence<DependencyNode> = sequence {
-        val queue = LinkedList(listOf(this@DependencyNode))
-        val visited = mutableSetOf<DependencyNode>()
-        while (queue.isNotEmpty()) {
-            val node = queue.remove()
-            if (visited.add(node)) {
-                yield(node)
-                queue.addAll(node.children.filter { it !in visited && childrenPredicate(it, node) })
-            } else {
-                if (includeDuplicates) {
-                    yield(node)
-                }
-            }
-        }
-    }
-
-    /**
-     * Prints the graph below the node using a Gradle-like output style.
-     */
-    fun prettyPrint(forMavenNode: MavenCoordinates? = null): String = buildString {
-        val allMavenDepsKeys = distinctBfsSequence()
-            .map { it.unwrap() }
-            .filterIsInstance<MavenDependencyNode>()
-            .groupBy { it.key }
-        prettyPrint(this, allMavenDepsKeys,forMavenNode = forMavenNode)
-    }
-
-    private fun prettyPrint(
-        builder: StringBuilder,
-        allMavenDepsKeys: Map<Key<MavenDependency>, List<MavenDependencyNode>>,
-        indent: StringBuilder = StringBuilder(),
-        visited: MutableSet<Pair<Key<*>, Any?>> = mutableSetOf(),
-        addLevel: Boolean = false,
-        forMavenNode: MavenCoordinates? = null
-    ) {
-        val thisUnwrapped = unwrap()
-        builder.append(indent).append(graphEntryName)
-
-        // key doesn't include a version on purpose,
-        // but different nodes referencing the same MavenDependency result in the same dependencies
-        // => add no need to distinguish those while pretty printing
-        val seen = !visited.add(key to ((thisUnwrapped as? MavenDependencyNode)?.dependency ?: (thisUnwrapped as? MavenDependencyConstraintNode)?.dependencyConstraint))
-        if (seen && children.any { it.shouldBePrinted(allMavenDepsKeys, forMavenNode) }) {
-            builder.append(" (*)")
-        } else if (thisUnwrapped is MavenDependencyConstraintNode) {
-            builder.append(" (c)")
-        }
-        builder.append('\n')
-        if (seen || children.isEmpty()) {
-            return
-        }
-
-        if (indent.isNotEmpty()) {
-            indent.setLength(indent.length - 5)
-            if (addLevel) {
-                indent.append("│    ")
-            } else {
-                indent.append("     ")
-            }
-        }
-
-        children
-            .filter { it.shouldBePrinted(allMavenDepsKeys, forMavenNode) }
-            .let { filteredNodes ->
-                filteredNodes.forEachIndexed { i, it ->
-                    val addAnotherLevel = i < filteredNodes.size - 1
-                    if (addAnotherLevel) {
-                        indent.append("├─── ")
-                    } else {
-                        indent.append("╰─── ")
-                    }
-                    it.prettyPrint(builder, allMavenDepsKeys, indent, visited, addAnotherLevel, forMavenNode)
-                    indent.setLength(indent.length - 5)
-                }
-            }
-    }
-
-    fun DependencyNode.shouldBePrinted(
-        allMavenDepsKeys: Map<Key<MavenDependency>, List<MavenDependencyNode>>,
-        forMavenNode: MavenCoordinates? = null
-    ): Boolean = unwrap().let {
-        it !is MavenDependencyConstraintNode || it.isConstraintAffectingTheGraph(
-            allMavenDepsKeys,
-            forMavenNode
-        )
-    }
-
-    fun MavenDependencyConstraintNode.isConstraintAffectingTheGraph(
-        allMavenDepsKeys: Map<Key<MavenDependency>, List<MavenDependencyNode>>,
-        forMavenNode: MavenCoordinates?
-    ): Boolean =
-        allMavenDepsKeys[this.key]?.let { affectedNode ->
-            // If there is a dependency with the original version equal to the constraint version, then constraint is noop.
-            affectedNode.none { dep ->
-                dep.originalVersion == dep.dependency.version && dep.originalVersion == this.version.resolve()
-            }
-                    &&
-                    // The constraint version is the same as the resulted dependency version,
-                    // and the original dependency version is different (⇒ constraint might have affected resolution)
-                    affectedNode.any { dep ->
-                        this.version.resolve() == dep.dependency.version && dep.originalVersion != dep.dependency.version
-                    }
-        } ?: forMavenNode?.let { group == it.groupId && module == it.artifactId }
-        ?: false
-
-    /**
-     * @param fileCondition is a predicate that is applied to each [DependencyFile] belonging to the dependency node.
-     * If the predicate returns true, then the file path is included in the returned list.
-     * If the predicate returns false, then the file path is excluded from the returned list.
-     * By default, all files are included.
-     *
-     * @param nodeBlock is a callback applied to each dependency node in the graph after it visited on graph traversal.
-     *
-     * @return paths of all artifacts belonging to dependency graph nodes.
-     */
-    fun dependencyPaths(
-        fileCondition: DependencyFile.() -> Boolean= { true },
-        nodeBlock: (DependencyNode) -> Unit = {}
-    ): List<Path> {
-        val files = mutableSetOf<Path>()
-        for (node in distinctBfsSequence()) {
-            if (node is MavenDependencyNode) {
-                node.dependency
-                    .files()
-                    .filter { it.fileCondition() }
-                    .mapNotNull { it.path }
-                    .forEach { file ->
-                        check(file.exists()) {
-                            "File '$file' was returned from dependency resolution, but is missing on disk"
-                        }
-                        files.add(file)
-                    }
-            }
-            nodeBlock(node)
-        }
-        return files.toList()
-    }
 }
 
 fun DependencyNode.unwrap(): DependencyNode =
@@ -297,7 +115,7 @@ class DependencyGraph(
         }
 
         /**
-         * This method creates serializable representation of the node
+         * This method creates a serializable representation of the node
          * (which is presented by the type implementing [SerializableDependencyNode] and annotated with [Serializable]),
          * and register it in the given context, getting [DependencyNodeReference] as a result of the registration.
          *
@@ -306,8 +124,8 @@ class DependencyGraph(
          *
          * To prevent loops during serialization, the creation of the serializable object representing the node
          * is split into two steps:
-         * 1. First, a plain data object is created with help of [SerializableDependencyNodeConverter.toEmptyNodePlain] with all references on other nodes left empty,
-         * but all other plain data get filled.
+         * 1. First, a plain data object is created with the help of [SerializableDependencyNodeConverter.toEmptyNodePlain]
+         * with all references on other nodes left empty, but all other plain data get filled.
          * This plain object is immediately registered in the given context,
          * getting [DependencyNodeReference] as a result of the registration.
          * 2. Before the method returns the resulting reference,
@@ -405,46 +223,46 @@ class DependencyGraphContext(
     /**
      * The transient fields below provide instant access to cached values by index.
      * It is assumed that indexes used for serialization match the indexes of serialized Map
+     *
+     * Every index is kept in sync incrementally by the corresponding `register*` method:
+     * an entry is appended at the very position that is handed out as its index.
+     * Rebuilding an index from the map keys is a fallback for the case when the map was filled in bulk,
+     * bypassing the `register*` methods (namely, on graph deserialization,
+     * see [DependencyGraphContextSerializer.deserialize]).
+     * Rebuilding on every registration would be quadratic in the number of graph entries,
+     * which is prohibitively slow for large projects (AMPER-5235).
      */
     @Transient
-    var allDependencyNodesList: List<SerializableDependencyNode> = emptyList()
-        get() {
-            if (field.size != allDependencyNodes.size) {
-                field = allDependencyNodes.keys.toList()
-            }
-            return field
-        }
-        private set
+    private val allDependencyNodesIndex: MutableList<SerializableDependencyNode> = mutableListOf()
+    val allDependencyNodesList: List<SerializableDependencyNode>
+        get() = allDependencyNodesIndex.resyncedWith(allDependencyNodes)
 
     @Transient
-    var mavenDependenciesList: List<MavenDependencyPlain> = emptyList()
-        get() {
-            if (field.size != allMavenDependencies.size) {
-                field = allMavenDependencies.keys.toList()
-            }
-            return field
-        }
-        private set
+    private val mavenDependenciesIndex: MutableList<MavenDependencyPlain> = mutableListOf()
+    val mavenDependenciesList: List<MavenDependencyPlain>
+        get() = mavenDependenciesIndex.resyncedWith(allMavenDependencies)
 
     @Transient
-    var mavenDependenciesConstraintsList: List<MavenDependencyConstraint> = emptyList()
-        get() {
-            if (field.size != allMavenDependencyConstraints.size) {
-                field = allMavenDependencyConstraints.keys.toList()
-            }
-            return field
-        }
-        private set
+    private val mavenDependenciesConstraintsIndex: MutableList<MavenDependencyConstraintPlain> = mutableListOf()
+    val mavenDependenciesConstraintsList: List<MavenDependencyConstraint>
+        get() = mavenDependenciesConstraintsIndex.resyncedWith(allMavenDependencyConstraints)
 
     @Transient
-    var allResolutionConfigsList: List<ResolutionConfigPlain> = emptyList()
-        get() {
-            if (field.size != allResolutionConfigs.size) {
-                field = allResolutionConfigs.keys.toList()
-            }
-            return field
+    private val allResolutionConfigsIndex: MutableList<ResolutionConfigPlain> = mutableListOf()
+    val allResolutionConfigsList: List<ResolutionConfigPlain>
+        get() = allResolutionConfigsIndex.resyncedWith(allResolutionConfigs)
+
+    /**
+     * Rebuilds this index from the keys of [source] if the two have gone out of sync,
+     * which only happens when [source] was filled without going through a `register*` method.
+     */
+    private fun <T> MutableList<T>.resyncedWith(source: Map<T, Int>): MutableList<T> {
+        if (size != source.size) {
+            clear()
+            addAll(source.keys)
         }
-        private set
+        return this
+    }
 
     fun <Node: DependencyNode, NodePlain: SerializableDependencyNode> registerSerializableDependencyNodeWithParent(
         node: Node, nodePlain: NodePlain, parent: DependencyNodeReference?
@@ -464,6 +282,7 @@ class DependencyGraphContext(
         }
 
         val refIndex = allDependencyNodeReferences.size
+        allDependencyNodesIndex.resyncedWith(allDependencyNodes).add(nodePlain)
         allDependencyNodes[nodePlain] = refIndex
 
         val reference = DependencyNodeReference(refIndex)
@@ -477,6 +296,7 @@ class DependencyGraphContext(
         if (allMavenDependencies[nodePlain] != null) error("Reference for node $mavenDependency is already registered")
 
         val refIndex = allMavenDependencyReferences.size
+        mavenDependenciesIndex.resyncedWith(allMavenDependencies).add(nodePlain)
         allMavenDependencies[nodePlain] = refIndex
 
         val reference = MavenDependencyReference(refIndex)
@@ -490,6 +310,7 @@ class DependencyGraphContext(
         if (allMavenDependencyConstraints[nodePlain] != null) error("Reference for node $constraint is already registered")
 
         val refIndex = allMavenDependencyConstraintReferences.size
+        mavenDependenciesConstraintsIndex.resyncedWith(allMavenDependencyConstraints).add(nodePlain)
         allMavenDependencyConstraints[nodePlain] = refIndex
 
         val reference = MavenDependencyConstraintReference(refIndex)
@@ -503,6 +324,7 @@ class DependencyGraphContext(
         if (allResolutionConfigs[nodePlain] != null) error("Reference for the resolution config $resolutionConfig is already registered")
 
         val refIndex = allResolutionConfigReferences.size
+        allResolutionConfigsIndex.resyncedWith(allResolutionConfigs).add(nodePlain)
         allResolutionConfigs[nodePlain] = refIndex
 
         val reference = ResolutionConfigReference(refIndex)
@@ -567,7 +389,7 @@ class DependencyGraphContext(
     fun rebuildDependencyNodesParentRefs() {
         allDependencyNodesList.forEachIndexed { index, node ->
             val parentRef = DependencyNodeReference(index)
-            for (childRef in node.childrenRefs) {
+            node.childrenRefs.forEach { childRef ->
                 allDependencyNodesList.getOrNull(childRef.index)?.parentsRefs?.add(parentRef)
             }
         }
@@ -633,7 +455,7 @@ class DependencyGraphContextSerializer: KSerializer<DependencyGraphContext> {
                         }
                         3 -> {
                             allResolutionConfigs =
-                                decodeSerializableElement(descriptor, 2, allResolutionConfigsSerializer).toMutableMap()
+                                decodeSerializableElement(descriptor, 3, allResolutionConfigsSerializer).toMutableMap()
                         }
                         CompositeDecoder.DECODE_DONE -> break
                         else -> error("Unexpected index: $index")
@@ -691,6 +513,28 @@ abstract class SerializableDependencyNodeBase(
 
     override fun toString() = graphEntryName
 }
+
+/**
+ * A node is a transitive dependency if neither the root nor a module references it directly,
+ * i.e., all its parents are Maven dependencies.
+ *
+ * A platform-specific module of a KMP library is the same library, so it is transitive only if the library is,
+ * see [kmpLibraryParents].
+ */
+internal val DependencyNode.isTransitive: Boolean
+    get() = parents.isNotEmpty()
+            && parents.all { it is MavenDependencyNode }
+            && kmpLibraryParents.all { it.isTransitive }
+
+/**
+ * The KMP libraries this node is a platform-specific module of (referenced from the libraries via `available-at`).
+ * Such a parent-child relation doesn't introduce a new dependency: the node represents the same library as its parent.
+ */
+val DependencyNode.kmpLibraryParents: List<MavenDependencyNode>
+    get() {
+        val kmpLibraryCoordinates = (this as? MavenDependencyNode)?.getParentKmpLibraryCoordinates() ?: return []
+        return parents.filterIsInstance<MavenDependencyNode>().filter { it.dependency.coordinates == kmpLibraryCoordinates }
+    }
 
 /**
  * @return true if there is no path (even transitive) to the given root from the node via node's parents

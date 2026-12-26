@@ -1,5 +1,5 @@
 /*
- * Copyright 2000-2025 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+ * Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
  */
 
 package org.jetbrains.amper.frontend.schema
@@ -7,10 +7,12 @@ package org.jetbrains.amper.frontend.schema
 import org.jetbrains.amper.frontend.helpers.FrontendTestCaseBase
 import org.jetbrains.amper.frontend.helpers.aomTest
 import org.jetbrains.amper.frontend.helpers.diagnosticsTest
+import org.junit.jupiter.api.Tag
 import kotlin.io.path.Path
 import kotlin.io.path.div
 import kotlin.test.Test
 
+@Tag("gold-file")
 internal class RepositoriesTest : FrontendTestCaseBase(Path("testResources") / "repositories") {
 
     @Test
@@ -20,7 +22,6 @@ internal class RepositoriesTest : FrontendTestCaseBase(Path("testResources") / "
 
     @Test
     fun `parsing credentials`() {
-        copyLocalToBuild("repositories-credentials.local.properties")
         aomTest("repositories-credentials")
     }
 
@@ -31,7 +32,16 @@ internal class RepositoriesTest : FrontendTestCaseBase(Path("testResources") / "
 
     @Test
     fun `repositories no credential key`() {
-        copyLocalToBuild("repositories-credentials.local.properties")
         diagnosticsTest("repositories-no-credentials-key")
+    }
+
+    @Test
+    fun `overriding provided repository`() {
+        aomTest("overriding-provided-repository")
+    }
+
+    @Test
+    fun `disable provided repository`() {
+        aomTest("disable-provided-repository")
     }
 }
